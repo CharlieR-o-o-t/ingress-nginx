@@ -107,7 +107,7 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 		ginkgo.By("requesting a token with the agent audience for the agent's own service account")
 		// What the agent presents (see agentTokenAudience): the control plane
 		// must answer it with a configuration.
-		audience := agentTokenAudience(f.Namespace)
+		audience := agentTokenAudience(f.ControllerPod().Namespace)
 		ownToken, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).CreateToken(context.TODO(), agentSA,
 			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{Audiences: []string{audience}}}, metav1.CreateOptions{})
 		assert.Nil(ginkgo.GinkgoT(), err)
@@ -129,7 +129,7 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 		// only come from the audience check.
 		wrongAudience, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).CreateToken(context.TODO(), agentSA,
 			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
-				Audiences: []string{fmt.Sprintf("other-control-plane.%s.svc", f.Namespace)},
+				Audiences: []string{fmt.Sprintf("other-control-plane.%s.svc", f.ControllerPod().Namespace)},
 			}}, metav1.CreateOptions{})
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotEmpty(ginkgo.GinkgoT(), wrongAudience.Status.Token)
@@ -240,7 +240,7 @@ func assertNoKubernetesAPICredentials(f *framework.Framework, pod *corev1.Pod) [
 		}
 	}
 
-	audience := agentTokenAudience(f.Namespace)
+	audience := agentTokenAudience(f.ControllerPod().Namespace) // the control plane Service lives with the controller
 	var agentTokens []mountedToken
 	agentTokenDirs := map[string][]string{} // container name -> token mount paths
 	agentTokenSources := 0
@@ -270,7 +270,8 @@ func assertNoKubernetesAPICredentials(f *framework.Framework, pod *corev1.Pod) [
 			}
 		}
 	}
-	assert.LessOrEqual(ginkgo.GinkgoT(), agentTokenSources, 1, "at most one projected token for the agent audience")
+	assert.Equal(ginkgo.GinkgoT(), 1, agentTokenSources, "exactly one projected token for the agent audience")
+	assert.NotEmpty(ginkgo.GinkgoT(), agentTokens, "the agent token must be mounted in a container")
 
 	containers := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
 	for i := range containers {
