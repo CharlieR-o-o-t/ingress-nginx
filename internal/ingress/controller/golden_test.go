@@ -65,6 +65,7 @@ import (
 	"github.com/eapache/channels"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -219,7 +220,7 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[
 	stopCh := make(chan struct{})
 	t.Cleanup(func() { close(stopCh) })
 	storer.Run(stopCh)
-	waitForStore(t, storer, updateCh, fx.ingresses)
+	waitForStore(t, storer, updateCh, storeExpectations(fx, objects))
 
 	tpl, err := ngx_template.NewTemplate(templatePath)
 	if err != nil {
@@ -472,24 +473,106 @@ func metaAccessor(obj k8sruntime.Object) (metav1.Object, error) {
 	return m, nil
 }
 
-// waitForStore drains the store events until it holds the expected Ingresses and
-// no event arrived for a while (informer handlers run asynchronously after the
-// caches report synced).
-func waitForStore(t *testing.T, s store.Storer, updateCh *channels.RingChannel, ingresses int) {
+// storeExpectation is something the store must show before the first sync, with
+// a description for the failure message.
+type storeExpectation struct {
+	what string
+	ok   func(store.Storer) bool
+}
+
+// storeExpectations lists what the informer handlers of the store must have
+// done with the fixture objects. They run asynchronously after the caches
+// report synced, so the listers alone do not prove it.
+func storeExpectations(fx *goldenFixture, objects []k8sruntime.Object) []storeExpectation {
+	exp := []storeExpectation{{
+		what: fmt.Sprintf("%d Ingresses", fx.ingresses),
+		ok:   func(s store.Storer) bool { return len(s.ListIngresses()) == fx.ingresses },
+	}}
+	for _, name := range []string{fx.tcpConfigMap, fx.udpConfigMap} {
+		if name == "" {
+			continue
+		}
+		exp = append(exp, storeExpectation{
+			what: "ConfigMap " + name,
+			ok: func(s store.Storer) bool {
+				_, err := s.GetConfigMap(name)
+				return err == nil
+			},
+		})
+	}
+	if fx.defaultSSLCertificate != "" {
+		exp = append(exp, localSSLCert(fx.defaultSSLCertificate))
+	}
+	for _, obj := range objects {
+		switch o := obj.(type) {
+		case *corev1.ConfigMap:
+			// The controller ConfigMap is parsed by the event handler: wait for
+			// a pinned value whose default differs (runtime.NumCPU).
+			if o.Namespace == goldenControllerNS && o.Name == goldenConfigMap {
+				want := o.Data["worker-processes"]
+				exp = append(exp, storeExpectation{
+					what: "worker-processes " + want + " from the controller ConfigMap",
+					ok:   func(s store.Storer) bool { return s.GetBackendConfiguration().WorkerProcesses == want },
+				})
+			}
+		case *networkingv1.Ingress:
+			// TLS Secrets of an Ingress are synced to disk after the Ingress is listed.
+			for _, tls := range o.Spec.TLS {
+				if tls.SecretName != "" && hasObject(objects, "Secret", o.Namespace, tls.SecretName) {
+					exp = append(exp, localSSLCert(o.Namespace+"/"+tls.SecretName))
+				}
+			}
+		}
+	}
+	return exp
+}
+
+func localSSLCert(key string) storeExpectation {
+	return storeExpectation{
+		what: "certificate " + key,
+		ok: func(s store.Storer) bool {
+			_, err := s.GetLocalSSLCert(key)
+			return err == nil
+		},
+	}
+}
+
+func hasObject(objects []k8sruntime.Object, kind, ns, name string) bool {
+	for _, obj := range objects {
+		m, err := metaAccessor(obj)
+		if err == nil && obj.GetObjectKind().GroupVersionKind().Kind == kind && m.GetNamespace() == ns && m.GetName() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForStore drains the store events until every expectation holds and then
+// no event arrived for a while. The expectations are the guard; the quiet
+// period only covers handlers no expectation names (CA and auth Secrets
+// referenced by annotations).
+func waitForStore(t *testing.T, s store.Storer, updateCh *channels.RingChannel, exp []storeExpectation) {
 	t.Helper()
 	const quiet = 500 * time.Millisecond
 	deadline := time.Now().Add(30 * time.Second)
+	var missing []string
 	for time.Now().Before(deadline) {
 		select {
 		case <-updateCh.Out():
 			continue
 		case <-time.After(quiet):
 		}
-		if len(s.ListIngresses()) == ingresses {
+		missing = missing[:0]
+		for _, e := range exp {
+			if !e.ok(s) {
+				missing = append(missing, e.what)
+			}
+		}
+		if len(missing) == 0 {
 			return
 		}
 	}
-	t.Fatalf("store did not settle: %d ingresses, want %d", len(s.ListIngresses()), ingresses)
+	t.Fatalf("store did not settle, missing: %s", strings.Join(missing, ", "))
 }
 
 // recordingNginxCommand wraps the real NginxCommand with Binary pointed at a
