@@ -221,7 +221,7 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[
 	}
 
 	dp := &recordingDataPlane{streamDone: make(chan struct{}, 1)}
-	cmd := &recordingNginxCommand{dp: dp}
+	cmd := newRecordingNginxCommand(t, dp)
 	n := &NGINXController{
 		cfg: &Configuration{
 			Client:                    client,
@@ -483,16 +483,40 @@ func waitForStore(t *testing.T, s store.Storer, updateCh *channels.RingChannel, 
 	t.Fatalf("store did not settle: %d ingresses, want %d", len(s.ListIngresses()), ingresses)
 }
 
-// recordingNginxCommand replaces the nginx binary: "nginx -t" and "nginx -s reload"
-// are recorded instead of executed.
+// recordingNginxCommand wraps the real NginxCommand with Binary pointed at a
+// stub script, so the argv in calls.txt is the one NginxCommand builds:
+// ExecCommand's from the returned exec.Cmd, Test's as logged by the stub.
 type recordingNginxCommand struct {
-	dp *recordingDataPlane
+	dp      *recordingDataPlane
+	real    NginxCommand
+	argvLog string
+}
+
+// nginxArgv0 replaces the stub path as argv[0] in calls.txt.
+const nginxArgv0 = "nginx"
+
+// nginxStub stands in for the nginx binary: it writes its arguments, one per
+// line, next to itself and succeeds.
+const nginxStub = `#!/bin/sh
+printf '%s\n' "$@" > "$0.argv"
+exit 0
+`
+
+func newRecordingNginxCommand(t *testing.T, dp *recordingDataPlane) *recordingNginxCommand {
+	t.Helper()
+	// Outside the test root: files.txt lists only what the controller writes.
+	stub := filepath.Join(t.TempDir(), nginxArgv0)
+	//nolint:gosec // the stub has to be executable
+	if err := os.WriteFile(stub, []byte(nginxStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &recordingNginxCommand{dp: dp, real: NginxCommand{Binary: stub}, argvLog: stub + ".argv"}
 }
 
 func (c *recordingNginxCommand) ExecCommand(args ...string) *exec.Cmd {
-	c.dp.addCall(fmt.Sprintf("exec nginx -c %s %s", cfgPath, strings.Join(args, " ")))
-	// a command that exists on every platform the unit tests run on and succeeds
-	return exec.Command(os.Args[0], "-test.run=^$") //nolint:gosec // re-runs the test binary itself
+	cmd := c.real.ExecCommand(args...)
+	c.dp.addCall("exec " + strings.Join(append([]string{nginxArgv0}, cmd.Args[1:]...), " "))
+	return cmd
 }
 
 func (c *recordingNginxCommand) Test(cfg string) ([]byte, error) {
@@ -500,11 +524,22 @@ func (c *recordingNginxCommand) Test(cfg string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = os.Remove(c.argvLog)
+	out, err := c.real.Test(cfg)
+	if err != nil {
+		return out, err
+	}
+	argv, err := os.ReadFile(c.argvLog)
+	if err != nil {
+		return nil, fmt.Errorf("the nginx stub did not log its arguments: %w", err)
+	}
 	c.dp.mu.Lock()
 	c.dp.tested = append(c.dp.tested, content)
+	n := len(c.dp.tested)
 	c.dp.mu.Unlock()
-	c.dp.addCall(fmt.Sprintf("test nginx -c %s -t (tested content #%d)", cfg, len(c.dp.tested)))
-	return nil, nil
+	args := strings.Fields(string(argv))
+	c.dp.addCall(fmt.Sprintf("test %s (tested content #%d)", strings.Join(append([]string{nginxArgv0}, args...), " "), n))
+	return out, nil
 }
 
 type postedBody struct {

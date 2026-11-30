@@ -16,9 +16,11 @@ Each fixture directory holds:
 The objects go into a fake clientset and through the real code: `store.New`
 and its informers and annotation parsers, then `syncIngress` -> `OnUpdate`
 (template, Lua and OpenTelemetry config, `nginx -t`, write, reload) ->
-`configureDynamically`. Only the nginx binary is replaced (a recorder behind
-the existing `NginxExecTester` interface), and the Lua endpoints are a recorder
-listening on the real ports 10246 (HTTP) and 10247 (stream socket).
+`configureDynamically`. Only the nginx binary is replaced: the real
+`NginxCommand` runs with `Binary` pointed at a stub script, so the `nginx`
+lines in `calls.txt` carry the argv `NginxCommand` builds. The Lua endpoints
+are a recorder listening on the real ports 10246 (HTTP) and 10247 (stream
+socket).
 
 ## Golden files
 
