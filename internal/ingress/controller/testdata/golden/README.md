@@ -19,8 +19,10 @@ and its informers and annotation parsers, then `syncIngress` -> `OnUpdate`
 `configureDynamically`. Only the nginx binary is replaced: the real
 `NginxCommand` runs with `Binary` pointed at a stub script, so the `nginx`
 lines in `calls.txt` carry the argv `NginxCommand` builds. The Lua endpoints
-are a recorder listening on the real ports 10246 (HTTP) and 10247 (stream
-socket).
+are a recorder. It listens on two free ports: the test points
+`nginx.StatusPort` and `nginx.StreamPort` at them, because other packages
+tested in parallel bind or probe 10246/10247 (`pkg/flags` fails when 10246 is
+taken).
 
 ## Golden files
 
@@ -79,6 +81,11 @@ Applied to every recorded artefact (`normalise` in the test), nothing else:
    terminator Lua reads up to) are written verbatim into the `SEND` line of
    `calls.txt`.
 6. **Ports** in `calls.txt` are written as `<status-port>` / `<stream-port>`.
+7. **Lua ports.** The free ports the test uses are mapped back to the defaults
+   where the controller renders them: `127.0.0.1:<port>` (the `listen`
+   directives in `nginx.conf`) and `"status_port"` in `cfg.json`. Only those
+   exact strings are replaced; the test fails if the ports are not the
+   defaults when it starts.
 
 Inputs pinned instead of normalised (in `common.yaml` and the test):
 

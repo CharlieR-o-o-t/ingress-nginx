@@ -154,6 +154,11 @@ func TestGoldenDataPlane(t *testing.T) {
 	oldUmask := syscall.Umask(0o022)
 	t.Cleanup(func() { syscall.Umask(oldUmask) })
 
+	// The Lua endpoints listen on free ports instead of 10246/10247: other
+	// packages tested in parallel bind or probe the real ones (pkg/flags fails
+	// when 10246 is taken). normalise maps them back to the defaults.
+	setLuaPorts(t)
+
 	// Subtests run sequentially: they share the Lua ports and package globals.
 	for i := range goldenFixtures {
 		fx := &goldenFixtures[i]
@@ -268,9 +273,8 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[
 		command:         cmd,
 	}
 
-	// The Lua endpoints are fixed ports (they are also rendered into nginx.conf),
-	// so the recorder listens on the real ones, only for the duration of the
-	// fixture: tests of other packages (metric/collectors) bind the same port.
+	// The controller posts to nginx.StatusPort and nginx.StreamPort, which
+	// setLuaPorts pointed at free ports for the test.
 	dp.listen(t)
 	defer dp.close()
 
@@ -340,6 +344,53 @@ func waitForStoreEvent(t *testing.T, updateCh *channels.RingChannel, match func(
 			t.Fatal("the store did not see the update")
 		}
 	}
+}
+
+// Production values of nginx.StatusPort and nginx.StreamPort, and the free
+// ports the test uses instead (see setLuaPorts and normalise).
+const (
+	defaultStatusPort = 10246
+	defaultStreamPort = 10247
+)
+
+var luaPortsBack *strings.Replacer
+
+// setLuaPorts points nginx.StatusPort and nginx.StreamPort at free ports for
+// the duration of the test.
+func setLuaPorts(t *testing.T) {
+	t.Helper()
+	if nginx.StatusPort != defaultStatusPort || nginx.StreamPort != defaultStreamPort {
+		t.Fatalf("nginx.StatusPort/StreamPort are %d/%d, want the defaults %d/%d",
+			nginx.StatusPort, nginx.StreamPort, defaultStatusPort, defaultStreamPort)
+	}
+	status, stream := freePort(t), freePort(t)
+	for status == stream {
+		stream = freePort(t)
+	}
+	nginx.StatusPort, nginx.StreamPort = status, stream
+	luaPortsBack = strings.NewReplacer(
+		fmt.Sprintf("127.0.0.1:%d", status), fmt.Sprintf("127.0.0.1:%d", defaultStatusPort),
+		fmt.Sprintf("127.0.0.1:%d", stream), fmt.Sprintf("127.0.0.1:%d", defaultStreamPort),
+		fmt.Sprintf(`"status_port":"%d"`, status), fmt.Sprintf(`"status_port":"%d"`, defaultStatusPort),
+	)
+	t.Cleanup(func() {
+		nginx.StatusPort, nginx.StreamPort = defaultStatusPort, defaultStreamPort
+		luaPortsBack = nil
+	})
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	addr, ok := l.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("unexpected address %v", l.Addr())
+	}
+	return addr.Port
 }
 
 // setGlobal overrides a package variable for the duration of the test.
@@ -793,6 +844,9 @@ var (
 // documented in testdata/golden/README.md.
 func normalise(root string, b []byte) []byte {
 	s := strings.ReplaceAll(string(b), root, "")
+	if luaPortsBack != nil {
+		s = luaPortsBack.Replace(s)
+	}
 	s = tempCfgSuffix.ReplaceAllString(s, "/tmp/nginx/nginx-cfg<random>")
 	s = checksumLine.ReplaceAllString(s, "# Configuration checksum: <checksum>")
 	s = backlogParam.ReplaceAllString(s, "backlog=<somaxconn>")
