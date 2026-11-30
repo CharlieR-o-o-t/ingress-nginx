@@ -686,9 +686,8 @@ func (c *recordingNginxCommand) Test(cfg string) ([]byte, error) {
 }
 
 type postedBody struct {
-	path        string
-	contentType string
-	body        []byte
+	path string
+	body []byte
 }
 
 // recordingDataPlane stands in for the Lua endpoints of NGINX: the HTTP
@@ -727,7 +726,7 @@ func (dp *recordingDataPlane) listen(t *testing.T) {
 				return
 			}
 			dp.mu.Lock()
-			dp.posts = append(dp.posts, postedBody{path: r.URL.Path, contentType: r.Header.Get("Content-Type"), body: body})
+			dp.posts = append(dp.posts, postedBody{path: r.URL.Path, body: body})
 			dp.calls = append(dp.calls, fmt.Sprintf("%s http://127.0.0.1:<status-port>%s content-type=%s", r.Method, r.URL.Path, r.Header.Get("Content-Type")))
 			dp.mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
