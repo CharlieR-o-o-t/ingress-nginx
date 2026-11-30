@@ -31,12 +31,7 @@ import (
 	"k8s.io/ingress-nginx/test/e2e/framework"
 )
 
-const (
-	logRequireBackendReload = "Configuration changes detected, backend reload required"
-	logBackendReloadSuccess = "Backend successfully reloaded"
-
-	waitForLuaSync = 5 * time.Second
-)
+const waitForLuaSync = 5 * time.Second
 
 var _ = framework.IngressNginxDescribe("[Lua] dynamic configuration", func() {
 	f := framework.NewDefaultFramework("dynamic-configuration")
