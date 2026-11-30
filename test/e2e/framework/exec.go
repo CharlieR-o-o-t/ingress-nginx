@@ -63,7 +63,7 @@ const (
 
 // ExecIngressPod executes a command inside the first container in ingress controller running pod
 //
-// Deprecated: use ExecNginxPod or ExecControllerPod, depending on what the command is about.
+// Deprecated: use ExecNginxPod.
 func (f *Framework) ExecIngressPod(command string) (string, error) {
 	return f.ExecCommand(f.pod, command)
 }
@@ -72,11 +72,6 @@ func (f *Framework) ExecIngressPod(command string) (string, error) {
 // (nginx.conf and other files NGINX reads, the nginx process, /dbg).
 func (f *Framework) ExecNginxPod(command string) (string, error) {
 	return f.execInContainer(f.NginxPod(), NginxContainer, command)
-}
-
-// ExecControllerPod executes a command in the controller container of the controller pod.
-func (f *Framework) ExecControllerPod(command string) (string, error) {
-	return f.execInContainer(f.ControllerPod(), ControllerContainer, command)
 }
 
 // ExecCommand executes a command inside a the first container in a running pod
