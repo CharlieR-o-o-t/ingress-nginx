@@ -16,10 +16,12 @@ permissions:
 jobs:
   release:
     name: Release
+    if: github.repository == 'CharlieR-o-o-t/ingress-nginx'
     runs-on: ubuntu-latest
 
     permissions:
-      contents: write
+      contents: read
+      packages: write
 
     steps:
       - name: Set up Python
@@ -41,11 +43,6 @@ jobs:
           echo "9027626f19ff9f3ac668f222917130ac885e289e922e1428bfd2e7f066324e31  /tmp/ah.tar.gz" | shasum --check
           sudo tar --extract --file /tmp/ah.tar.gz --directory /usr/local/bin ah
 
-      - name: Set up Git
-        run: |
-          git config --global user.name "${GITHUB_ACTOR}"
-          git config --global user.email "${GITHUB_ACTOR}@users.noreply.github.com"
-
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -56,11 +53,17 @@ jobs:
           ct lint --config .ct.yaml
           ah lint --path charts/ingress-nginx
 
+      # Published as an OCI artifact: oci://ghcr.io/charlier-o-o-t/charts/ingress-nginx
       - name: Release chart
-        uses: helm/chart-releaser-action@cae68fefc6b5f367a0275617c9f83181ba54714f # v1.7.0
         env:
-          CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CR_RELEASE_NAME_TEMPLATE: helm-chart-{{ .Version }}
-          CR_SKIP_EXISTING: true
-        with:
-          charts_dir: charts
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_REPO: oci://ghcr.io/charlier-o-o-t/charts
+        run: |
+          version=$(helm show chart charts/ingress-nginx | awk '/^version:/ {print $2}')
+          echo "${GHCR_TOKEN}" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          if helm show chart "${CHART_REPO}/ingress-nginx" --version "${version}" >/dev/null 2>&1; then
+            echo "chart ${version} is already published, skipping"
+            exit 0
+          fi
+          helm package charts/ingress-nginx --destination /tmp/chart
+          helm push "/tmp/chart/ingress-nginx-${version}.tgz" "${CHART_REPO}"
