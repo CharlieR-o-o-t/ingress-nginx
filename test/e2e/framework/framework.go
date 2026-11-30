@@ -205,18 +205,6 @@ func (f *Framework) AfterEach() {
 	ginkgo.By("Dumping NGINX logs")
 	Logf("%v", log)
 
-	// Today both are the same pod: dump the controller logs only when they differ.
-	if f.ControllerPod().GetName() != f.NginxPod().GetName() {
-		log, err = f.ControllerLogs()
-		if err != nil {
-			Logf("Unexpected error obtaining controller logs: %v", err)
-			return
-		}
-
-		ginkgo.By("Dumping controller logs")
-		Logf("%v", log)
-	}
-
 	o, err = f.NamespaceContent()
 	if err != nil {
 		Logf("Unexpected error obtaining namespace information: %v", err)
