@@ -42,14 +42,31 @@ const splitPendingReason = "enabled by the control/data plane split"
 
 const serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // a path, not a credential
 
-// agentTokenAudience is the contract these specs pin for the agent's identity:
-// the only service account token the nginx pod may hold is a projected one
-// bound to this audience. The agent presents it to the control plane; the
-// Kubernetes API server does not accept the audience, so it is no API
-// credential. If the agent authenticates by its mTLS client certificate alone
-// instead, drop the exception in assertNoKubernetesAPICredentials and the token
-// steps of the agent spec.
-const agentTokenAudience = "ingress-nginx-control-plane" //nolint:gosec // an audience name, not a credential
+// The agent authenticates to the control plane with two credentials, the same
+// way NGINX Gateway Fabric does:
+//
+//   - an mTLS client certificate signed by the control plane CA. It keeps
+//     anything but an ingress-nginx agent off the gRPC endpoint, but it is
+//     shared by all agents, so it does not say which IngressController the
+//     agent belongs to;
+//   - a projected service account token whose audience is the control plane
+//     Service (agentTokenAudience). The control plane resolves it with a
+//     TokenReview to the agent's service account and pod and sends only that
+//     IngressController's configuration. The Kubernetes API server does not
+//     accept the audience, so it is no API credential.
+//
+// That token is the only one the nginx pod may hold.
+
+// controlPlaneService is the Service the agents connect to. Its name is part of
+// the contract the split implements.
+const controlPlaneService = "ingress-nginx-control-plane"
+
+// agentTokenAudience is the audience of the agent's projected token: the DNS
+// name of the control plane Service, <service>.<namespace>.svc. A token issued
+// for one control plane is refused by another.
+func agentTokenAudience(namespace string) string {
+	return fmt.Sprintf("%s.%s.svc", controlPlaneService, namespace)
+}
 
 const ingressesAPIPath = "https://kubernetes.default.svc/apis/networking.k8s.io/v1/namespaces/%s/ingresses"
 
@@ -59,23 +76,25 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 	f := framework.NewDefaultFramework("split-security")
 
 	ginkgo.It("the nginx pod holds no Kubernetes API token and cannot use the Kubernetes API", func() {
-		agentTokens := assertNoKubernetesAPICredentials(f, f.NginxPod())
+		pod := f.NginxPod()
+		agentTokens := assertNoKubernetesAPICredentials(f, pod)
 
 		ginkgo.By("getting no access to the Kubernetes API from the nginx pod")
 		// The request carries the token at the default path when there is one:
 		// today that is the controller's token and listing Ingresses returns
 		// 200. Without any token the request is anonymous and must be refused.
-		status, out := apiStatusFromNginxPod(f, fmt.Sprintf(`if [ -s %[1]s ]; then wget -q -S -O /dev/null --no-check-certificate `+
+		status, out := apiStatusFromContainer(f, pod, framework.NginxContainer, fmt.Sprintf(`if [ -s %[1]s ]; then wget -q -S -O /dev/null --no-check-certificate `+
 			`--header "Authorization: Bearer $(cat %[1]s)" "$u"; else wget -q -S -O /dev/null --no-check-certificate "$u"; fi`, serviceAccountTokenPath))
 		assert.Contains(ginkgo.GinkgoT(), []string{"401", "403"}, status, "the API server must refuse the request: %q", out)
 
 		ginkgo.By("getting no access to the Kubernetes API with the agent's token")
 		// The audience of the agent's token is not one the API server accepts:
 		// authentication itself fails.
-		for _, tokenPath := range agentTokens {
-			status, out := apiStatusFromNginxPod(f, fmt.Sprintf(`wget -q -S -O /dev/null --no-check-certificate `+
-				`--header "Authorization: Bearer $(cat %s)" "$u"`, tokenPath))
-			assert.Equal(ginkgo.GinkgoT(), "401", status, "the API server must not accept the agent token %s: %q", tokenPath, out)
+		// In every container that mounts it, the agent's own or nginx's.
+		for _, t := range agentTokens {
+			status, out := apiStatusFromContainer(f, pod, t.container, fmt.Sprintf(`wget -q -S -O /dev/null --no-check-certificate `+
+				`--header "Authorization: Bearer $(cat %s)" "$u"`, t.path))
+			assert.Equal(ginkgo.GinkgoT(), "401", status, "the API server must not accept the agent token %s in container %q: %q", t.path, t.container, out)
 		}
 	})
 
@@ -88,8 +107,9 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 		ginkgo.By("requesting a token with the agent audience for the agent's own service account")
 		// What the agent presents (see agentTokenAudience): the control plane
 		// must answer it with a configuration.
+		audience := agentTokenAudience(f.Namespace)
 		ownToken, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).CreateToken(context.TODO(), agentSA,
-			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{Audiences: []string{agentTokenAudience}}}, metav1.CreateOptions{})
+			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{Audiences: []string{audience}}}, metav1.CreateOptions{})
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotEmpty(ginkgo.GinkgoT(), ownToken.Status.Token)
 
@@ -100,23 +120,29 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 		assert.Nil(ginkgo.GinkgoT(), err)
 
 		otherToken, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).CreateToken(context.TODO(), otherSA.Name,
-			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{Audiences: []string{agentTokenAudience}}}, metav1.CreateOptions{})
+			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{Audiences: []string{audience}}}, metav1.CreateOptions{})
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotEmpty(ginkgo.GinkgoT(), otherToken.Status.Token)
 
-		ginkgo.By("requesting a token with a wrong audience for the agent's own service account")
+		ginkgo.By("requesting a token for another control plane's audience for the agent's own service account")
 		// Same identity as the agent, only the audience differs: a refusal can
 		// only come from the audience check.
 		wrongAudience, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).CreateToken(context.TODO(), agentSA,
-			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{Audiences: []string{"not-ingress-nginx"}}}, metav1.CreateOptions{})
+			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
+				Audiences: []string{fmt.Sprintf("other-control-plane.%s.svc", f.Namespace)},
+			}}, metav1.CreateOptions{})
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotEmpty(ginkgo.GinkgoT(), wrongAudience.Status.Token)
 
 		// The data plane client (agent -> control plane over gRPC/mTLS) is added
-		// by the split. With it: present the other IngressController's token and
-		// the wrong-audience token and expect the control plane to refuse the
-		// stream (Unauthenticated / PermissionDenied) and to send no
-		// configuration; with ownToken the agent must still get one.
+		// by the split. With it:
+		//   - without a client certificate, or with one from another CA, the TLS
+		//     handshake fails before any token is looked at;
+		//   - with a valid client certificate, the other IngressController's
+		//     token and the wrong-audience token are refused (Unauthenticated /
+		//     PermissionDenied) and no configuration is sent;
+		//   - with a valid client certificate and ownToken the agent gets its
+		//     IngressController's configuration and nothing of another one.
 		ginkgo.Fail("needs the data plane agent client: " + splitPendingReason)
 	})
 
@@ -134,12 +160,31 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 			assert.Contains(ginkgo.GinkgoT(), err.Error(), "[emerg]", "the rejection must come from nginx -t")
 		}
 
+		ginkgo.By("having no nginx binary anywhere in the control plane pod")
+		// The rejection above came from nginx -t. If no container of the
+		// control plane pod (which holds the API token) can run nginx, the
+		// validation ran elsewhere; a split that keeps nginx -t next to the API
+		// token fails here.
+		controlPlane := f.ControllerPod()
+		for i := range controlPlane.Spec.Containers {
+			c := controlPlane.Spec.Containers[i].Name
+			out, err := f.ExecInContainer(controlPlane, c,
+				`sh -c 'command -v nginx; find / \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type f -name nginx -perm -u+x -print 2>/dev/null; true'`)
+			assert.Nil(ginkgo.GinkgoT(), err, "container %q", c)
+			assert.Empty(ginkgo.GinkgoT(), strings.TrimSpace(out), "container %q of the control plane pod can run nginx", c)
+		}
+
 		ginkgo.By("running nginx -t where no Kubernetes API token is mounted")
-		// The nginx binary that validates the configuration lives in the nginx
-		// pod; it must not see an API token there.
+		// The only place left is the nginx pod; it must not see an API token.
 		assertNoKubernetesAPICredentials(f, f.NginxPod())
 	})
 })
+
+// mountedToken is where a container of the nginx pod sees the agent's token.
+type mountedToken struct {
+	container string
+	path      string
+}
 
 // httpStatusLine matches the status line wget -S prints, e.g. "  HTTP/1.1 403 Forbidden".
 var httpStatusLine = regexp.MustCompile(`(?m)^\s*HTTP/[0-9.]+ (\d{3})\b`)
@@ -147,12 +192,12 @@ var httpStatusLine = regexp.MustCompile(`(?m)^\s*HTTP/[0-9.]+ (\d{3})\b`)
 // jwtLike matches a JSON Web Token (header and payload are base64url JSON objects).
 const jwtLike = `eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`
 
-// apiStatusFromNginxPod runs request (a shell snippet that calls wget -S on
-// "$u", the Ingresses of the test namespace) in the nginx container and returns
+// apiStatusFromContainer runs request (a shell snippet that calls wget -S on
+// "$u", the Ingresses of the test namespace) in a container of pod and returns
 // the HTTP status code the API server answered with.
-func apiStatusFromNginxPod(f *framework.Framework, request string) (status, out string) {
+func apiStatusFromContainer(f *framework.Framework, pod *corev1.Pod, container, request string) (status, out string) {
 	cmd := fmt.Sprintf(`sh -c 'u=%s; { %s; } 2>&1; true'`, fmt.Sprintf(ingressesAPIPath, f.Namespace), request)
-	out, err := f.ExecNginxPod(cmd)
+	out, err := f.ExecInContainer(pod, container, cmd)
 	assert.Nil(ginkgo.GinkgoT(), err)
 	m := httpStatusLine.FindStringSubmatch(out)
 	if !assert.NotNil(ginkgo.GinkgoT(), m, "no HTTP status line in %q", out) {
@@ -164,10 +209,9 @@ func apiStatusFromNginxPod(f *framework.Framework, request string) (status, out 
 // assertNoKubernetesAPICredentials checks that no service account token usable
 // against the Kubernetes API reaches the pod: not by automount, not by a
 // projected or Secret volume, not by an environment variable, and not as a file
-// anywhere in the nginx container. The one exception is a projected token for
-// agentTokenAudience; it returns the paths of those tokens in the nginx
-// container.
-func assertNoKubernetesAPICredentials(f *framework.Framework, pod *corev1.Pod) []string {
+// anywhere in any container of the pod. The one exception is a projected token
+// for agentTokenAudience; it returns where that token is mounted.
+func assertNoKubernetesAPICredentials(f *framework.Framework, pod *corev1.Pod) []mountedToken {
 	ginkgo.By("not mounting a Kubernetes API token")
 	assert.NotNil(ginkgo.GinkgoT(), pod.Spec.AutomountServiceAccountToken, "automountServiceAccountToken must be set explicitly")
 	if pod.Spec.AutomountServiceAccountToken != nil {
@@ -183,18 +227,22 @@ func assertNoKubernetesAPICredentials(f *framework.Framework, pod *corev1.Pod) [
 		return s != nil && s.Type == corev1.SecretTypeServiceAccountToken
 	}
 
-	mountPaths := map[string]string{}
+	// volume name -> container name -> mount path, for every container of the
+	// pod: the agent and its token may live in a container of their own.
+	mounts := map[string]map[string]string{}
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
-		if c.Name != framework.NginxContainer {
-			continue
-		}
 		for _, m := range c.VolumeMounts {
-			mountPaths[m.Name] = m.MountPath
+			if mounts[m.Name] == nil {
+				mounts[m.Name] = map[string]string{}
+			}
+			mounts[m.Name][c.Name] = m.MountPath
 		}
 	}
 
-	var agentTokens, agentTokenDirs []string
+	audience := agentTokenAudience(f.Namespace)
+	var agentTokens []mountedToken
+	agentTokenDirs := map[string][]string{} // container name -> token mount paths
 	agentTokenSources := 0
 	for i := range pod.Spec.Volumes {
 		v := &pod.Spec.Volumes[i]
@@ -207,14 +255,14 @@ func assertNoKubernetesAPICredentials(f *framework.Framework, pod *corev1.Pod) [
 		for _, src := range v.Projected.Sources {
 			if t := src.ServiceAccountToken; t != nil {
 				// An empty audience means the API server's own.
-				if !assert.Equal(ginkgo.GinkgoT(), agentTokenAudience, t.Audience,
+				if !assert.Equal(ginkgo.GinkgoT(), audience, t.Audience,
 					"volume %q projects a service account token for another audience than the agent's", v.Name) {
 					continue
 				}
 				agentTokenSources++
-				if dir, ok := mountPaths[v.Name]; ok {
-					agentTokens = append(agentTokens, path.Join(dir, t.Path))
-					agentTokenDirs = append(agentTokenDirs, dir)
+				for container, dir := range mounts[v.Name] {
+					agentTokens = append(agentTokens, mountedToken{container: container, path: path.Join(dir, t.Path)})
+					agentTokenDirs[container] = append(agentTokenDirs[container], dir)
 				}
 			}
 			if src.Secret != nil {
@@ -241,17 +289,20 @@ func assertNoKubernetesAPICredentials(f *framework.Framework, pod *corev1.Pod) [
 		}
 	}
 
-	ginkgo.By("finding no other token file or variable in the nginx container")
-	out, err := f.ExecNginxPod(fmt.Sprintf("sh -c 'test -e %s && echo present || echo absent'", serviceAccountTokenPath))
-	assert.Nil(ginkgo.GinkgoT(), err)
-	assert.Equal(ginkgo.GinkgoT(), "absent", strings.TrimSpace(out))
+	ginkgo.By("finding no other token file or variable in any container of the pod")
+	for i := range pod.Spec.Containers {
+		c := pod.Spec.Containers[i].Name
+		out, err := f.ExecInContainer(pod, c, fmt.Sprintf("sh -c 'test -e %s && echo present || echo absent'", serviceAccountTokenPath))
+		assert.Nil(ginkgo.GinkgoT(), err, "container %q", c)
+		assert.Equal(ginkgo.GinkgoT(), "absent", strings.TrimSpace(out), "container %q", c)
 
-	// Token volumes are separate mounts: no -xdev. /proc, /sys, /dev and the
-	// agent token volume are skipped.
-	out, err = f.ExecNginxPod(fmt.Sprintf(`sh -c 'find / \( %s \) -prune -o -type f -size -64k `+
-		`-exec grep -lE "%s" {} + 2>/dev/null; env | grep -E "=%[2]s" | cut -d= -f1; true'`, findPrune(agentTokenDirs), jwtLike))
-	assert.Nil(ginkgo.GinkgoT(), err)
-	assert.Empty(ginkgo.GinkgoT(), strings.TrimSpace(out), "files or variables holding a token")
+		// Token volumes are separate mounts: no -xdev. /proc, /sys, /dev and the
+		// agent token volume are skipped.
+		out, err = f.ExecInContainer(pod, c, fmt.Sprintf(`sh -c 'find / \( %s \) -prune -o -type f -size -64k `+
+			`-exec grep -lE "%s" {} + 2>/dev/null; env | grep -E "=%[2]s" | cut -d= -f1; true'`, findPrune(agentTokenDirs[c]), jwtLike))
+		assert.Nil(ginkgo.GinkgoT(), err, "container %q", c)
+		assert.Empty(ginkgo.GinkgoT(), strings.TrimSpace(out), "container %q: files or variables holding a token", c)
+	}
 
 	return agentTokens
 }

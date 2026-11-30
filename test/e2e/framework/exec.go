@@ -79,6 +79,11 @@ func (f *Framework) ExecCommand(pod *corev1.Pod, command string) (string, error)
 	return f.execInContainer(pod, ControllerContainer, command)
 }
 
+// ExecInContainer executes a command in the named container of a running pod.
+func (f *Framework) ExecInContainer(pod *corev1.Pod, container, command string) (string, error) {
+	return f.execInContainer(pod, container, command)
+}
+
 func (f *Framework) execInContainer(pod *corev1.Pod, container, command string) (string, error) {
 	var (
 		execOut bytes.Buffer
