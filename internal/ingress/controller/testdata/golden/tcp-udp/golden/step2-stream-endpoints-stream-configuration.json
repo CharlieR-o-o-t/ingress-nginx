@@ -1,0 +1,152 @@
+[
+  {
+    "name": "tcp-default-echo-80",
+    "service": {
+      "metadata": {},
+      "spec": {
+        "ports": [
+          {
+            "name": "http",
+            "protocol": "TCP",
+            "port": 80,
+            "targetPort": 8080
+          }
+        ],
+        "clusterIP": "10.96.0.20",
+        "type": "ClusterIP"
+      },
+      "status": {
+        "loadBalancer": {}
+      }
+    },
+    "port": 9000,
+    "sslPassthrough": false,
+    "endpoints": [
+      {
+        "address": "10.244.0.10",
+        "port": "8080"
+      },
+      {
+        "address": "10.244.0.11",
+        "port": "8080"
+      }
+    ],
+    "sessionAffinityConfig": {
+      "name": "",
+      "mode": "",
+      "cookieSessionAffinity": {
+        "name": ""
+      }
+    },
+    "upstreamHashByConfig": {},
+    "noServer": false,
+    "trafficShapingPolicy": {
+      "weight": 0,
+      "weightTotal": 0,
+      "header": "",
+      "headerValue": "",
+      "headerPattern": "",
+      "cookie": ""
+    }
+  },
+  {
+    "name": "tcp-default-echo-80",
+    "service": {
+      "metadata": {},
+      "spec": {
+        "ports": [
+          {
+            "name": "http",
+            "protocol": "TCP",
+            "port": 80,
+            "targetPort": 8080
+          }
+        ],
+        "clusterIP": "10.96.0.20",
+        "type": "ClusterIP"
+      },
+      "status": {
+        "loadBalancer": {}
+      }
+    },
+    "port": 9001,
+    "sslPassthrough": false,
+    "endpoints": [
+      {
+        "address": "10.244.0.10",
+        "port": "8080"
+      },
+      {
+        "address": "10.244.0.11",
+        "port": "8080"
+      }
+    ],
+    "sessionAffinityConfig": {
+      "name": "",
+      "mode": "",
+      "cookieSessionAffinity": {
+        "name": ""
+      }
+    },
+    "upstreamHashByConfig": {},
+    "noServer": false,
+    "trafficShapingPolicy": {
+      "weight": 0,
+      "weightTotal": 0,
+      "header": "",
+      "headerValue": "",
+      "headerPattern": "",
+      "cookie": ""
+    }
+  },
+  {
+    "name": "udp-default-dns-53",
+    "service": {
+      "metadata": {},
+      "spec": {
+        "ports": [
+          {
+            "name": "dns",
+            "protocol": "UDP",
+            "port": 53,
+            "targetPort": 5353
+          }
+        ],
+        "clusterIP": "10.96.0.40",
+        "type": "ClusterIP"
+      },
+      "status": {
+        "loadBalancer": {}
+      }
+    },
+    "port": 5353,
+    "sslPassthrough": false,
+    "endpoints": [
+      {
+        "address": "10.244.3.10",
+        "port": "5353"
+      },
+      {
+        "address": "10.244.3.11",
+        "port": "5353"
+      }
+    ],
+    "sessionAffinityConfig": {
+      "name": "",
+      "mode": "",
+      "cookieSessionAffinity": {
+        "name": ""
+      }
+    },
+    "upstreamHashByConfig": {},
+    "noServer": false,
+    "trafficShapingPolicy": {
+      "weight": 0,
+      "weightTotal": 0,
+      "header": "",
+      "headerValue": "",
+      "headerPattern": "",
+      "cookie": ""
+    }
+  }
+]

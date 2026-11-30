@@ -74,7 +74,7 @@ var _ = framework.DescribeSetting("Configmap change", func() {
 			})
 		assert.NotEqual(ginkgo.GinkgoT(), checksum, newChecksum)
 
-		logs, err := f.NginxLogs()
+		logs, err := f.ControllerLogs()
 		assert.Nil(ginkgo.GinkgoT(), err, "obtaining nginx logs")
 		assert.Contains(ginkgo.GinkgoT(), logs, "Backend successfully reloaded")
 	})

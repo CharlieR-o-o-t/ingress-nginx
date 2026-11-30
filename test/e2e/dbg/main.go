@@ -45,7 +45,7 @@ var _ = framework.IngressNginxDescribe("Debug CLI", func() {
 		})
 
 		cmd := "/dbg backends list"
-		output, err := f.ExecIngressPod(cmd)
+		output, err := f.ExecNginxPod(cmd)
 		assert.Nil(ginkgo.GinkgoT(), err)
 
 		// Should be 2: the default and the echo deployment
@@ -64,14 +64,14 @@ var _ = framework.IngressNginxDescribe("Debug CLI", func() {
 		})
 
 		cmd := "/dbg backends list"
-		output, err := f.ExecIngressPod(cmd)
+		output, err := f.ExecNginxPod(cmd)
 		assert.Nil(ginkgo.GinkgoT(), err)
 
 		backends := strings.Split(output, "\n")
 		assert.Greater(ginkgo.GinkgoT(), len(backends), 0)
 
 		getCmd := "/dbg backends get " + backends[0]
-		output, err = f.ExecIngressPod(getCmd)
+		output, err = f.ExecNginxPod(getCmd)
 		assert.Nil(ginkgo.GinkgoT(), err)
 
 		var f map[string]interface{}
@@ -89,7 +89,7 @@ var _ = framework.IngressNginxDescribe("Debug CLI", func() {
 		f.EnsureIngress(ing)
 
 		cmd := "/dbg general"
-		output, err := f.ExecIngressPod(cmd)
+		output, err := f.ExecNginxPod(cmd)
 		assert.Nil(ginkgo.GinkgoT(), err)
 
 		var f interface{}

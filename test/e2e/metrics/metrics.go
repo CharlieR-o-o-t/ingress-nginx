@@ -65,7 +65,7 @@ var _ = framework.IngressNginxDescribe("[metrics] exported prometheus metrics", 
 			Status(http.StatusOK)
 		time.Sleep(waitForMetrics)
 
-		ip := f.GetNginxPodIP()
+		ip := f.GetControllerPodIP()
 		mf, err := f.GetMetric("nginx_ingress_controller_request_size", ip)
 		assert.ErrorContains(ginkgo.GinkgoT(), err, "nginx_ingress_controller_request_size")
 		assert.Nil(ginkgo.GinkgoT(), mf)
@@ -87,7 +87,7 @@ var _ = framework.IngressNginxDescribe("[metrics] exported prometheus metrics", 
 			Status(http.StatusOK)
 		time.Sleep(waitForMetrics)
 
-		ip := f.GetNginxPodIP()
+		ip := f.GetControllerPodIP()
 		mf, err := f.GetMetric("nginx_ingress_controller_request_size", ip)
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotNil(ginkgo.GinkgoT(), mf)
@@ -109,7 +109,7 @@ var _ = framework.IngressNginxDescribe("[metrics] exported prometheus metrics", 
 			Status(http.StatusNotFound)
 		time.Sleep(waitForMetrics)
 
-		ip := f.GetNginxPodIP()
+		ip := f.GetControllerPodIP()
 		reqMetrics, err := f.GetMetric("nginx_ingress_controller_requests", ip)
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotNil(ginkgo.GinkgoT(), reqMetrics.Metric)
@@ -133,7 +133,7 @@ var _ = framework.IngressNginxDescribe("[metrics] exported prometheus metrics", 
 			Status(http.StatusNotFound)
 		time.Sleep(waitForMetrics)
 
-		ip := f.GetNginxPodIP()
+		ip := f.GetControllerPodIP()
 		reqMetrics, err := f.GetMetric("nginx_ingress_controller_requests", ip)
 		assert.EqualError(ginkgo.GinkgoT(), err, "there is no metric with name nginx_ingress_controller_requests")
 		assert.Nil(ginkgo.GinkgoT(), reqMetrics)

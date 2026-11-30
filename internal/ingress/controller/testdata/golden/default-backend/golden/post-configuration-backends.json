@@ -1,0 +1,152 @@
+[
+  {
+    "name": "custom-default-backend-default-echo",
+    "service": {
+      "metadata": {},
+      "spec": {
+        "ports": [
+          {
+            "name": "http",
+            "protocol": "TCP",
+            "port": 80,
+            "targetPort": 8080
+          }
+        ],
+        "clusterIP": "10.96.0.20",
+        "type": "ClusterIP"
+      },
+      "status": {
+        "loadBalancer": {}
+      }
+    },
+    "port": 0,
+    "sslPassthrough": false,
+    "endpoints": [
+      {
+        "address": "10.244.0.10",
+        "port": "8080"
+      },
+      {
+        "address": "10.244.0.11",
+        "port": "8080"
+      }
+    ],
+    "sessionAffinityConfig": {
+      "name": "",
+      "mode": "",
+      "cookieSessionAffinity": {
+        "name": ""
+      }
+    },
+    "upstreamHashByConfig": {
+      "upstream-hash-by-subset-size": 3
+    },
+    "noServer": false,
+    "trafficShapingPolicy": {
+      "weight": 0,
+      "weightTotal": 0,
+      "header": "",
+      "headerValue": "",
+      "headerPattern": "",
+      "cookie": ""
+    }
+  },
+  {
+    "name": "default-echo-80",
+    "service": {
+      "metadata": {},
+      "spec": {
+        "ports": [
+          {
+            "name": "http",
+            "protocol": "TCP",
+            "port": 80,
+            "targetPort": 8080
+          }
+        ],
+        "clusterIP": "10.96.0.20",
+        "type": "ClusterIP"
+      },
+      "status": {
+        "loadBalancer": {}
+      }
+    },
+    "port": 0,
+    "sslPassthrough": false,
+    "endpoints": [
+      {
+        "address": "10.244.0.10",
+        "port": "8080"
+      },
+      {
+        "address": "10.244.0.11",
+        "port": "8080"
+      }
+    ],
+    "sessionAffinityConfig": {
+      "name": "",
+      "mode": "",
+      "cookieSessionAffinity": {
+        "name": ""
+      }
+    },
+    "upstreamHashByConfig": {
+      "upstream-hash-by-subset-size": 3
+    },
+    "noServer": false,
+    "trafficShapingPolicy": {
+      "weight": 0,
+      "weightTotal": 0,
+      "header": "",
+      "headerValue": "",
+      "headerPattern": "",
+      "cookie": ""
+    }
+  },
+  {
+    "name": "upstream-default-backend",
+    "service": {
+      "metadata": {},
+      "spec": {
+        "ports": [
+          {
+            "name": "http",
+            "protocol": "TCP",
+            "port": 80,
+            "targetPort": 8080
+          }
+        ],
+        "clusterIP": "10.96.0.30",
+        "type": "ClusterIP"
+      },
+      "status": {
+        "loadBalancer": {}
+      }
+    },
+    "port": 0,
+    "sslPassthrough": false,
+    "endpoints": [
+      {
+        "address": "10.244.2.10",
+        "port": "8080"
+      }
+    ],
+    "sessionAffinityConfig": {
+      "name": "",
+      "mode": "",
+      "cookieSessionAffinity": {
+        "name": ""
+      }
+    },
+    "upstreamHashByConfig": {},
+    "noServer": false,
+    "trafficShapingPolicy": {
+      "weight": 0,
+      "weightTotal": 0,
+      "header": "",
+      "headerValue": "",
+      "headerPattern": "",
+      "cookie": ""
+    }
+  }
+]

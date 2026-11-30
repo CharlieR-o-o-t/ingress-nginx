@@ -1,0 +1,68 @@
+# Started with --default-backend-service=ingress-nginx/default-http-backend.
+apiVersion: v1
+kind: Service
+metadata:
+  name: default-http-backend
+  namespace: ingress-nginx
+  uid: 00000000-0000-0000-0000-000000000a01
+spec:
+  type: ClusterIP
+  clusterIP: 10.96.0.30
+  ports:
+  - name: http
+    port: 80
+    protocol: TCP
+    targetPort: 8080
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: default-http-backend-abcde
+  namespace: ingress-nginx
+  labels:
+    kubernetes.io/service-name: default-http-backend
+addressType: IPv4
+ports:
+- name: http
+  port: 8080
+  protocol: TCP
+endpoints:
+- addresses: ["10.244.2.10"]
+  conditions: {ready: true}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: catch-all
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000a02
+spec:
+  ingressClassName: nginx
+  defaultBackend:
+    service:
+      name: echo
+      port:
+        number: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: with-default-backend
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000a03
+  annotations:
+    nginx.ingress.kubernetes.io/default-backend: echo
+    nginx.ingress.kubernetes.io/custom-http-errors: "404,503"
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: errors.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: echo
+            port:
+              number: 80

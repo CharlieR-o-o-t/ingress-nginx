@@ -35,7 +35,7 @@ func (f *Framework) GetLbAlgorithm(serviceName string, servicePort int) (string,
 	backendName := fmt.Sprintf("%s-%s-%v", f.Namespace, serviceName, servicePort)
 	cmd := fmt.Sprintf("/dbg backends get %s", backendName)
 
-	output, err := f.ExecIngressPod(cmd)
+	output, err := f.ExecNginxPod(cmd)
 	if err != nil {
 		return "", err
 	}
@@ -54,20 +54,44 @@ func (f *Framework) GetLbAlgorithm(serviceName string, servicePort int) (string,
 	return algorithm, nil
 }
 
+// Container names in the ingress-nginx pod(s). Today both are the single
+// "controller" container; the control/data plane split will change them.
+const (
+	ControllerContainer = "controller"
+	NginxContainer      = "controller"
+)
+
 // ExecIngressPod executes a command inside the first container in ingress controller running pod
+//
+// Deprecated: use ExecNginxPod.
 func (f *Framework) ExecIngressPod(command string) (string, error) {
 	return f.ExecCommand(f.pod, command)
 }
 
+// ExecNginxPod executes a command in the NGINX container of the NGINX pod
+// (nginx.conf and other files NGINX reads, the nginx process, /dbg).
+func (f *Framework) ExecNginxPod(command string) (string, error) {
+	return f.execInContainer(f.NginxPod(), NginxContainer, command)
+}
+
 // ExecCommand executes a command inside a the first container in a running pod
 func (f *Framework) ExecCommand(pod *corev1.Pod, command string) (string, error) {
+	return f.execInContainer(pod, ControllerContainer, command)
+}
+
+// ExecInContainer executes a command in the named container of a running pod.
+func (f *Framework) ExecInContainer(pod *corev1.Pod, container, command string) (string, error) {
+	return f.execInContainer(pod, container, command)
+}
+
+func (f *Framework) execInContainer(pod *corev1.Pod, container, command string) (string, error) {
 	var (
 		execOut bytes.Buffer
 		execErr bytes.Buffer
 	)
 
 	//nolint:gosec // Ignore G204 error
-	cmd := exec.Command("/bin/bash", "-c", fmt.Sprintf("%v exec --namespace %s %s --container controller -- %s", KubectlPath, pod.Namespace, pod.Name, command))
+	cmd := exec.Command("/bin/bash", "-c", fmt.Sprintf("%v exec --namespace %s %s --container %s -- %s", KubectlPath, pod.Namespace, pod.Name, container, command))
 	cmd.Stdout = &execOut
 	cmd.Stderr = &execErr
 

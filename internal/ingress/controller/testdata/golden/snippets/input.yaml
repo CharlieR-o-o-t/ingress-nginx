@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+data:
+  allow-snippet-annotations: "true"
+  annotations-risk-level: Critical
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: snippets
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000801
+  annotations:
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "X-Location-Snippet: on";
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location = /server-snippet {
+        return 200 "server-snippet";
+      }
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: snippets.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: echo
+            port:
+              number: 80

@@ -66,6 +66,8 @@ type Framework struct {
 	Namespace    string
 	IngressClass string
 
+	// pod is the ingress-nginx pod. Today it runs both the controller and
+	// NGINX; use ControllerPod or NginxPod to say which side a step is about.
 	pod *v1.Pod
 	// We use httpbun as a service that we route to in our tests through
 	// the ingress controller. We add it as part of the framework as it
@@ -185,7 +187,7 @@ func (f *Framework) AfterEach() {
 	}
 
 	cmd := "cat /etc/nginx/nginx.conf"
-	o, err := f.ExecCommand(f.pod, cmd)
+	o, err := f.ExecNginxPod(cmd)
 	if err != nil {
 		Logf("Unexpected error obtaining nginx.conf file: %v", err)
 		return
@@ -243,9 +245,15 @@ func (f *Framework) GetNginxIP() string {
 	return s.Spec.ClusterIP
 }
 
-// GetNginxPodIP returns the IP addresses of the running pods
+// GetNginxPodIP returns the IP address of the running NGINX pod (data path).
 func (f *Framework) GetNginxPodIP() string {
-	return f.pod.Status.PodIP
+	return f.NginxPod().Status.PodIP
+}
+
+// GetControllerPodIP returns the IP address of the running controller pod
+// (metrics and healthz on the controller port).
+func (f *Framework) GetControllerPodIP() string {
+	return f.ControllerPod().Status.PodIP
 }
 
 // GetURL returns the URL should be used to make a request to NGINX
@@ -255,7 +263,24 @@ func (f *Framework) GetURL(requestScheme RequestScheme) string {
 }
 
 // GetIngressNGINXPod returns the ingress controller running pod
+//
+// Deprecated: use ControllerPod or NginxPod, depending on what the step is about.
 func (f *Framework) GetIngressNGINXPod() *v1.Pod {
+	return f.pod
+}
+
+// ControllerPod returns the pod that runs the controller: Kubernetes API
+// access, store, template rendering, events, metrics and the admission webhook.
+// Today the controller and NGINX share one pod, so this is the same pod as
+// NginxPod; the control/data plane split will make them different pods.
+func (f *Framework) ControllerPod() *v1.Pod {
+	return f.pod
+}
+
+// NginxPod returns the pod that runs NGINX: nginx.conf and the other files
+// NGINX reads, the nginx processes, Lua and the data path.
+// Today the controller and NGINX share one pod, see ControllerPod.
+func (f *Framework) NginxPod() *v1.Pod {
 	return f.pod
 }
 
@@ -300,10 +325,20 @@ func (f *Framework) WaitForNginxCustomConfiguration(from, to string, matcher fun
 	assert.Nil(ginkgo.GinkgoT(), err, "waiting for nginx server condition/s")
 }
 
-// NginxLogs returns the logs of the nginx ingress controller pod running
+// NginxLogs returns the logs of the running NGINX pod (access and error logs).
 func (f *Framework) NginxLogs() (string, error) {
-	if isRunning, err := podRunningReady(f.pod); err == nil && isRunning {
-		return Logs(f.KubeClientSet, f.Namespace, f.pod.Name)
+	return f.podLogs(f.NginxPod())
+}
+
+// ControllerLogs returns the logs of the running controller pod (sync, reload,
+// secret and annotation messages).
+func (f *Framework) ControllerLogs() (string, error) {
+	return f.podLogs(f.ControllerPod())
+}
+
+func (f *Framework) podLogs(pod *v1.Pod) (string, error) {
+	if isRunning, err := podRunningReady(pod); err == nil && isRunning {
+		return Logs(f.KubeClientSet, f.Namespace, pod.Name)
 	}
 
 	return "", fmt.Errorf("no nginx ingress controller pod is running (logs)")
@@ -318,7 +353,7 @@ func (f *Framework) matchNginxConditions(name string, matcher func(cfg string) b
 			cmd = fmt.Sprintf("cat /etc/nginx/nginx.conf | awk '/## start server %v/,/## end server %v/'", name, name)
 		}
 
-		o, err := f.ExecCommand(f.pod, cmd)
+		o, err := f.ExecNginxPod(cmd)
 		if err != nil {
 			return false, nil
 		}
@@ -340,7 +375,7 @@ func (f *Framework) matchLuaConditions(matcher func(jsonCfg map[string]interface
 	return func() (bool, error) {
 		cmd := "cat /etc/nginx/lua/cfg.json"
 
-		o, err := f.ExecCommand(f.pod, cmd)
+		o, err := f.ExecNginxPod(cmd)
 		if err != nil {
 			return false, nil
 		}
@@ -363,7 +398,7 @@ func (f *Framework) matchNginxCustomConditions(from, to string, matcher func(cfg
 	return func() (bool, error) {
 		cmd := fmt.Sprintf("cat /etc/nginx/nginx.conf| awk '/%v/,/%v/'", from, to)
 
-		o, err := f.ExecCommand(f.pod, cmd)
+		o, err := f.ExecNginxPod(cmd)
 		if err != nil {
 			return false, nil
 		}
@@ -464,14 +499,15 @@ func (f *Framework) UpdateNginxConfigMapData(key, value string) {
 // WaitForReload calls the passed function and
 // asserts it has caused at least 1 reload.
 func (f *Framework) WaitForReload(fn func()) {
-	initialReloadCount := getReloadCount(f.pod, f.Namespace, f.KubeClientSet)
+	// RELOAD events are recorded by the controller on its own pod.
+	initialReloadCount := getReloadCount(f.ControllerPod(), f.Namespace, f.KubeClientSet)
 
 	fn()
 
 	count := 0
 	//nolint:staticcheck // TODO: will replace it since wait.Poll is deprecated
 	err := wait.Poll(1*time.Second, DefaultTimeout, func() (bool, error) {
-		reloads := getReloadCount(f.pod, f.Namespace, f.KubeClientSet)
+		reloads := getReloadCount(f.ControllerPod(), f.Namespace, f.KubeClientSet)
 		// most of the cases reload the ingress controller
 		// in cases where the value is not modified we could wait forever
 		if count > 5 && reloads == initialReloadCount {
@@ -499,12 +535,12 @@ func getReloadCount(pod *v1.Pod, namespace string, client kubernetes.Interface) 
 	return reloadCount
 }
 
-// DeleteNGINXPod deletes the currently running pod. It waits for the replacement pod to be up.
+// DeleteNGINXPod deletes the currently running NGINX pod. It waits for the replacement pod to be up.
 // Grace period to wait for pod shutdown is in seconds.
 func (f *Framework) DeleteNGINXPod(grace int64) {
 	ns := f.Namespace
 
-	err := f.KubeClientSet.CoreV1().Pods(ns).Delete(context.TODO(), f.pod.GetName(), *metav1.NewDeleteOptions(grace))
+	err := f.KubeClientSet.CoreV1().Pods(ns).Delete(context.TODO(), f.NginxPod().GetName(), *metav1.NewDeleteOptions(grace))
 	assert.Nil(ginkgo.GinkgoT(), err, "deleting ingress nginx pod")
 	//nolint:staticcheck // TODO: will replace it since wait.Poll is deprecated
 	err = wait.Poll(Poll, DefaultTimeout, func() (bool, error) {

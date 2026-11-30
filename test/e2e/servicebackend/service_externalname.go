@@ -332,7 +332,7 @@ var _ = framework.IngressNginxDescribe("[Service] Type ExternalName", func() {
 
 		ginkgo.By("checking the service is updated to use new host")
 		dbgCmd := "/dbg backends all"
-		output, err := f.ExecIngressPod(dbgCmd)
+		output, err := f.ExecNginxPod(dbgCmd)
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.Contains(
 			ginkgo.GinkgoT(),

@@ -1,0 +1,59 @@
+# Objects shared by every fixture. A fixture file can add objects or replace
+# them (same kind/namespace/name). Data of the controller ConfigMap
+# ingress-nginx/ingress-nginx-controller is merged key by key instead.
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: nginx
+  uid: 00000000-0000-0000-0000-00000000c1a5
+spec:
+  controller: k8s.io/ingress-nginx
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+data:
+  # Pinned because the defaults depend on the host (runtime.NumCPU and
+  # RLIMIT_NOFILE); see README.md.
+  worker-processes: "2"
+  max-worker-open-files: "65536"
+  # Default depends on whether the host has IPv6 (internal/net.IsIPv6Enabled).
+  disable-ipv6-dns: "true"
+  # The controller writes this file; the test root is substituted for @ROOT@
+  # and stripped again from the recorded output.
+  opentelemetry-config: "@ROOT@/etc/ingress-controller/telemetry/opentelemetry.toml"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  namespace: default
+  uid: 00000000-0000-0000-0000-0000000000e1
+spec:
+  type: ClusterIP
+  clusterIP: 10.96.0.20
+  ports:
+  - name: http
+    port: 80
+    protocol: TCP
+    targetPort: 8080
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: echo-abcde
+  namespace: default
+  labels:
+    kubernetes.io/service-name: echo
+addressType: IPv4
+ports:
+- name: http
+  port: 8080
+  protocol: TCP
+endpoints:
+- addresses: ["10.244.0.10"]
+  conditions: {ready: true}
+- addresses: ["10.244.0.11"]
+  conditions: {ready: true}

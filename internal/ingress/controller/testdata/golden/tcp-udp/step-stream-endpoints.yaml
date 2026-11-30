@@ -1,0 +1,20 @@
+# Step 2: another endpoint behind the UDP service. Only the stream
+# configuration changes, so the controller must resend it on the stream socket
+# without nginx -t and reload.
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: dns-abcde
+  namespace: default
+  labels:
+    kubernetes.io/service-name: dns
+addressType: IPv4
+ports:
+- name: dns
+  port: 5353
+  protocol: UDP
+endpoints:
+- addresses: ["10.244.3.10"]
+  conditions: {ready: true}
+- addresses: ["10.244.3.11"]
+  conditions: {ready: true}

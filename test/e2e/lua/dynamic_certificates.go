@@ -73,7 +73,7 @@ var _ = framework.IngressNginxDescribe("[Lua] dynamic certificates", func() {
 
 		time.Sleep(waitForLuaSync)
 
-		ip := f.GetNginxPodIP()
+		ip := f.GetControllerPodIP()
 		mf, err := f.GetMetric("nginx_ingress_controller_success", ip)
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotNil(ginkgo.GinkgoT(), mf)
@@ -150,7 +150,17 @@ var _ = framework.IngressNginxDescribe("[Lua] dynamic certificates", func() {
 			ing, err := f.KubeClientSet.NetworkingV1().Ingresses(f.Namespace).Get(context.TODO(), host, metav1.GetOptions{})
 			assert.Nil(ginkgo.GinkgoT(), err)
 
-			ensureHTTPSRequest(f, fmt.Sprintf("%s?id=dummy_log_splitter_foo_bar", f.GetURL(framework.HTTPS)), host, host)
+			ensureHTTPSRequest(f, f.GetURL(framework.HTTPS), host, host)
+
+			// The reload count comes from the controller; the NGINX log cannot
+			// tell whether the controller reloaded once the two are separate pods.
+			ip := f.GetControllerPodIP()
+			mf, err := f.GetMetric("nginx_ingress_controller_success", ip)
+			assert.Nil(ginkgo.GinkgoT(), err)
+			assert.NotNil(ginkgo.GinkgoT(), mf)
+
+			rc0, err := extractReloadCount(mf)
+			assert.Nil(ginkgo.GinkgoT(), err)
 
 			_, err = framework.CreateIngressTLSSecret(f.KubeClientSet,
 				ing.Spec.TLS[0].Hosts,
@@ -169,17 +179,15 @@ var _ = framework.IngressNginxDescribe("[Lua] dynamic certificates", func() {
 			ginkgo.By("serving the configured certificate on HTTPS endpoint")
 			ensureHTTPSRequest(f, f.GetURL(framework.HTTPS), host, host)
 
-			log, err := f.NginxLogs()
-			assert.Nil(ginkgo.GinkgoT(), err)
-			assert.NotEmpty(ginkgo.GinkgoT(), log)
-
-			index := strings.Index(log, "id=dummy_log_splitter_foo_bar")
-			assert.GreaterOrEqual(ginkgo.GinkgoT(), index, 0, "log does not contains id=dummy_log_splitter_foo_bar")
-			restOfLogs := log[index:]
-
 			ginkgo.By("skipping Nginx reload")
-			assert.NotContains(ginkgo.GinkgoT(), restOfLogs, logRequireBackendReload)
-			assert.NotContains(ginkgo.GinkgoT(), restOfLogs, logBackendReloadSuccess)
+			mf, err = f.GetMetric("nginx_ingress_controller_success", ip)
+			assert.Nil(ginkgo.GinkgoT(), err)
+			assert.NotNil(ginkgo.GinkgoT(), mf)
+
+			rc1, err := extractReloadCount(mf)
+			assert.Nil(ginkgo.GinkgoT(), err)
+
+			assert.Equal(ginkgo.GinkgoT(), rc0, rc1)
 		})
 
 		ginkgo.It("falls back to using default certificate when secret gets deleted without reloading", func() {
@@ -188,7 +196,7 @@ var _ = framework.IngressNginxDescribe("[Lua] dynamic certificates", func() {
 
 			ensureHTTPSRequest(f, fmt.Sprintf("%s?id=dummy_log_splitter_foo_bar", f.GetURL(framework.HTTPS)), host, host)
 
-			ip := f.GetNginxPodIP()
+			ip := f.GetControllerPodIP()
 			mf, err := f.GetMetric("nginx_ingress_controller_success", ip)
 			assert.Nil(ginkgo.GinkgoT(), err)
 			assert.NotNil(ginkgo.GinkgoT(), mf)
