@@ -156,21 +156,25 @@ func TestGoldenDataPlane(t *testing.T) {
 
 	// The Lua endpoints listen on free ports instead of 10246/10247: other
 	// packages tested in parallel bind or probe the real ones (pkg/flags fails
-	// when 10246 is taken). normalise maps them back to the defaults.
-	setLuaPorts(t)
+	// when 10246 is taken). normalise maps them back to the defaults. The
+	// listeners stay open for the whole test, so no other process can take the
+	// ports between two fixtures.
+	dp := newRecordingDataPlane(t)
+	setLuaPorts(t, dp.statusPort, dp.streamPort)
 
-	// Subtests run sequentially: they share the Lua ports and package globals.
+	// Subtests run sequentially: they share the recorder and package globals.
 	for i := range goldenFixtures {
 		fx := &goldenFixtures[i]
 		t.Run(fx.name, func(t *testing.T) {
-			got := runGoldenFixture(t, fx, templatePath)
+			got := runGoldenFixture(t, fx, templatePath, dp)
 			compareGolden(t, filepath.Join(goldenDir, fx.name, "golden"), got)
 		})
 	}
 }
 
 // runGoldenFixture syncs one fixture and returns the normalised artefacts by file name.
-func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[string][]byte {
+func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string, dp *recordingDataPlane) map[string][]byte {
+	dp.reset()
 	root := t.TempDir()
 	for _, d := range []string{
 		"/etc/nginx/lua",
@@ -235,7 +239,6 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[
 	// Built by hand, not by NewNGINXController (which reads the host resolver,
 	// generates a fake certificate and starts NGINX): the values follow the
 	// flag defaults. The README lists this under "Not covered".
-	dp := &recordingDataPlane{streamDone: make(chan struct{}, 1)}
 	cmd := newRecordingNginxCommand(t, dp)
 	n := &NGINXController{
 		cfg: &Configuration{
@@ -274,10 +277,7 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[
 	}
 
 	// The controller posts to nginx.StatusPort and nginx.StreamPort, which
-	// setLuaPorts pointed at free ports for the test.
-	dp.listen(t)
-	defer dp.close()
-
+	// setLuaPorts pointed at the ports the recorder listens on.
 	runSync := func() {
 		t.Helper()
 		if err := n.syncIngress(nil); err != nil {
@@ -355,17 +355,13 @@ const (
 
 var luaPortsBack *strings.Replacer
 
-// setLuaPorts points nginx.StatusPort and nginx.StreamPort at free ports for
-// the duration of the test.
-func setLuaPorts(t *testing.T) {
+// setLuaPorts points nginx.StatusPort and nginx.StreamPort at the ports of the
+// recorder for the duration of the test.
+func setLuaPorts(t *testing.T, status, stream int) {
 	t.Helper()
 	if nginx.StatusPort != defaultStatusPort || nginx.StreamPort != defaultStreamPort {
 		t.Fatalf("nginx.StatusPort/StreamPort are %d/%d, want the defaults %d/%d",
 			nginx.StatusPort, nginx.StreamPort, defaultStatusPort, defaultStreamPort)
-	}
-	status, stream := freePort(t), freePort(t)
-	for status == stream {
-		stream = freePort(t)
 	}
 	nginx.StatusPort, nginx.StreamPort = status, stream
 	luaPortsBack = strings.NewReplacer(
@@ -377,20 +373,6 @@ func setLuaPorts(t *testing.T) {
 		nginx.StatusPort, nginx.StreamPort = defaultStatusPort, defaultStreamPort
 		luaPortsBack = nil
 	})
-}
-
-func freePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	addr, ok := l.Addr().(*net.TCPAddr)
-	if !ok {
-		t.Fatalf("unexpected address %v", l.Addr())
-	}
-	return addr.Port
 }
 
 // setGlobal overrides a package variable for the duration of the test.
@@ -692,7 +674,11 @@ type postedBody struct {
 
 // recordingDataPlane stands in for the Lua endpoints of NGINX: the HTTP
 // configuration endpoint (nginx.StatusPort) and the stream socket (nginx.StreamPort).
+// One recorder serves the whole test; reset clears it between fixtures and steps.
 type recordingDataPlane struct {
+	statusPort int
+	streamPort int
+
 	mu      sync.Mutex
 	calls   []string
 	posts   []postedBody
@@ -701,16 +687,21 @@ type recordingDataPlane struct {
 
 	flushMu    sync.Mutex
 	streamDone chan struct{}
-	close      func()
 }
 
 const streamSentinel = "golden-test-sentinel"
 
-func (dp *recordingDataPlane) listen(t *testing.T) {
-	httpListener, err := tryListen("tcp", fmt.Sprintf("127.0.0.1:%v", nginx.StatusPort))
+// newRecordingDataPlane listens on two free ports of 127.0.0.1 until the end of
+// the test. t must be the top-level test: the handlers report errors to it.
+func newRecordingDataPlane(t *testing.T) *recordingDataPlane {
+	t.Helper()
+	dp := &recordingDataPlane{streamDone: make(chan struct{}, 1)}
+
+	httpListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listening on the Lua configuration port %d: %v", nginx.StatusPort, err)
+		t.Fatalf("listening for the Lua configuration endpoint: %v", err)
 	}
+	dp.statusPort = listenerPort(t, httpListener)
 	server := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -738,10 +729,11 @@ func (dp *recordingDataPlane) listen(t *testing.T) {
 		}
 	}()
 
-	streamListener, err := tryListen("tcp", fmt.Sprintf("127.0.0.1:%v", nginx.StreamPort))
+	streamListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listening on the Lua stream port %d: %v", nginx.StreamPort, err)
+		t.Fatalf("listening for the Lua stream socket: %v", err)
 	}
+	dp.streamPort = listenerPort(t, streamListener)
 	// Connections are handled one by one, in accept order (see flushStream).
 	go func() {
 		for {
@@ -774,11 +766,20 @@ func (dp *recordingDataPlane) listen(t *testing.T) {
 		}
 	}()
 
-	dp.close = func() {
+	t.Cleanup(func() {
 		server.Close()
 		streamListener.Close()
+	})
+	return dp
+}
+
+func listenerPort(t *testing.T, l net.Listener) int {
+	t.Helper()
+	addr, ok := l.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("unexpected address %v", l.Addr())
 	}
-	t.Cleanup(dp.close)
+	return addr.Port
 }
 
 // reset forgets what was recorded so far (before the next step of a fixture).
@@ -800,7 +801,7 @@ func (dp *recordingDataPlane) addCall(c string) {
 func (dp *recordingDataPlane) flushStream() error {
 	dp.flushMu.Lock()
 	defer dp.flushMu.Unlock()
-	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%v", nginx.StreamPort))
+	conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%v", dp.streamPort))
 	if err != nil {
 		return err
 	}

@@ -19,7 +19,8 @@ and its informers and annotation parsers, then `syncIngress` -> `OnUpdate`
 `configureDynamically`. Only the nginx binary is replaced: the real
 `NginxCommand` runs with `Binary` pointed at a stub script, so the `nginx`
 lines in `calls.txt` carry the argv `NginxCommand` builds. The Lua endpoints
-are a recorder. It listens on two free ports: the test points
+are a recorder. It listens on two free ports, opened once for the whole test
+so no other process can take them between fixtures: the test points
 `nginx.StatusPort` and `nginx.StreamPort` at them, because other packages
 tested in parallel bind or probe 10246/10247 (`pkg/flags` fails when 10246 is
 taken).
