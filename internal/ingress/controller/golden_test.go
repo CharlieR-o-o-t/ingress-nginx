@@ -41,6 +41,7 @@ package controller
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -62,6 +63,7 @@ import (
 
 	"github.com/eapache/channels"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -105,10 +107,24 @@ type goldenFixture struct {
 	udpConfigMap          string
 	// number of Ingresses the store must hold before the sync runs
 	ingresses int
+	// syncs after the first one, in order
+	steps []goldenStep
+}
+
+// goldenStep is a sync that follows the first one of a fixture: it starts from
+// the configuration the first sync left running (runningConfig, files, NGINX).
+type goldenStep struct {
+	name string
+	// update names a file in the fixture directory whose objects replace the
+	// existing ones before the sync. Empty: a resync without any change.
+	update string
 }
 
 var goldenFixtures = []goldenFixture{
-	{name: "plain-http", ingresses: 1},
+	{name: "plain-http", ingresses: 1, steps: []goldenStep{
+		{name: "endpoints", update: "step-endpoints.yaml"},
+		{name: "resync"},
+	}},
 	{name: "tls-secret", ingresses: 1},
 	{name: "default-certificate", ingresses: 1, defaultSSLCertificate: "ingress-nginx/default-cert"},
 	{name: "auth-basic", ingresses: 1},
@@ -119,7 +135,10 @@ var goldenFixtures = []goldenFixture{
 	{name: "snippets", ingresses: 1},
 	{name: "custom-headers", ingresses: 1},
 	{name: "default-backend", ingresses: 2, defaultService: "ingress-nginx/default-http-backend"},
-	{name: "tcp-udp", ingresses: 0, tcpConfigMap: "ingress-nginx/tcp-services", udpConfigMap: "ingress-nginx/udp-services"},
+	{name: "tcp-udp", ingresses: 0, tcpConfigMap: "ingress-nginx/tcp-services", udpConfigMap: "ingress-nginx/udp-services", steps: []goldenStep{
+		{name: "stream-endpoints", update: "step-stream-endpoints.yaml"},
+		{name: "resync"},
+	}},
 }
 
 func TestGoldenDataPlane(t *testing.T) {
@@ -240,18 +259,77 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[
 	}
 
 	// The Lua endpoints are fixed ports (they are also rendered into nginx.conf),
-	// so the recorder listens on the real ones, only for the duration of the sync:
-	// tests of other packages (metric/collectors) bind the same port.
+	// so the recorder listens on the real ones, only for the duration of the
+	// fixture: tests of other packages (metric/collectors) bind the same port.
 	dp.listen(t)
-	if err := n.syncIngress(nil); err != nil {
-		t.Fatalf("syncIngress: %v", err)
-	}
-	if err := dp.flushStream(); err != nil {
-		t.Fatal(err)
-	}
-	dp.close()
+	defer dp.close()
 
-	return collectGoldenArtefacts(t, root, dp)
+	runSync := func() {
+		t.Helper()
+		if err := n.syncIngress(nil); err != nil {
+			t.Fatalf("syncIngress: %v", err)
+		}
+		if err := dp.flushStream(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runSync()
+	out := collectGoldenArtefacts(t, root, dp)
+
+	// Later syncs start from what the first one left running. Only what they
+	// send is recorded: an endpoints-only change must reach Lua without
+	// nginx -t and reload, a resync without changes must send nothing.
+	for i, step := range fx.steps {
+		dp.reset()
+		if step.update != "" {
+			applyGoldenUpdate(t, client, updateCh, root, filepath.Join(fx.name, step.update))
+		}
+		runSync()
+		prefix := fmt.Sprintf("step%d-%s-", i+2, step.name)
+		for name, content := range collectCalls(t, root, dp) {
+			out[prefix+name] = content
+		}
+	}
+
+	return out
+}
+
+// applyGoldenUpdate replaces existing objects with the ones in the file name and waits
+// until the store has seen each of them.
+func applyGoldenUpdate(t *testing.T, client *fake.Clientset, updateCh *channels.RingChannel, root, name string) {
+	t.Helper()
+	for _, obj := range decodeGoldenFile(t, name, root) {
+		switch o := obj.(type) {
+		case *discoveryv1.EndpointSlice:
+			if _, err := client.DiscoveryV1().EndpointSlices(o.Namespace).Update(context.TODO(), o, metav1.UpdateOptions{}); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			waitForStoreEvent(t, updateCh, func(e store.Event) bool {
+				eps, ok := e.Obj.(*discoveryv1.EndpointSlice)
+				return ok && e.Type == store.UpdateEvent && eps.Namespace == o.Namespace && eps.Name == o.Name
+			})
+		default:
+			t.Fatalf("%s: updating a %T is not implemented", name, obj)
+		}
+	}
+}
+
+// waitForStoreEvent waits for the store event that match accepts. The store
+// sends it after its listers hold the new object.
+func waitForStoreEvent(t *testing.T, updateCh *channels.RingChannel, match func(store.Event) bool) {
+	t.Helper()
+	timeout := time.After(30 * time.Second)
+	for {
+		select {
+		case v := <-updateCh.Out():
+			if e, ok := v.(store.Event); ok && match(e) {
+				return
+			}
+		case <-timeout:
+			t.Fatal("the store did not see the update")
+		}
+	}
 }
 
 // setGlobal overrides a package variable for the duration of the test.
@@ -303,43 +381,12 @@ func loadGoldenObjects(t *testing.T, fixture, root string) []k8sruntime.Object {
 	byKey := map[key]k8sruntime.Object{}
 
 	for _, name := range []string{"common.yaml", filepath.Join(fixture, "input.yaml")} {
-		raw := string(readGoldenFile(t, name))
-		raw = strings.ReplaceAll(raw, rootPlaceholder, root)
-		raw = b64Placeholder.ReplaceAllStringFunc(raw, func(m string) string {
-			return base64.StdEncoding.EncodeToString(readGoldenFile(t, filepath.Join("certs", b64Placeholder.FindStringSubmatch(m)[1])))
-		})
-
-		reader := utilyaml.NewYAMLReader(bufio.NewReader(strings.NewReader(raw)))
-		for {
-			doc, err := reader.Read()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("%s: %v", name, err)
-			}
-			if len(bytes.TrimSpace(doc)) == 0 {
-				continue
-			}
-			obj, gvk, err := scheme.Codecs.UniversalDeserializer().Decode(doc, nil, nil)
-			if err != nil {
-				t.Fatalf("%s: %v", name, err)
-			}
+		for _, obj := range decodeGoldenFile(t, name, root) {
 			meta, err := metaAccessor(obj)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if s, ok := obj.(*corev1.Secret); ok && len(s.StringData) > 0 {
-				if s.Data == nil {
-					s.Data = map[string][]byte{}
-				}
-				for k, v := range s.StringData {
-					s.Data[k] = []byte(v)
-				}
-				s.StringData = nil
-			}
-
-			k := key{gvk.Kind, meta.GetNamespace(), meta.GetName()}
+			k := key{obj.GetObjectKind().GroupVersionKind().Kind, meta.GetNamespace(), meta.GetName()}
 			prev, exists := byKey[k]
 			if !exists {
 				order = append(order, k)
@@ -366,6 +413,46 @@ func loadGoldenObjects(t *testing.T, fixture, root string) []k8sruntime.Object {
 		objects = append(objects, byKey[k])
 	}
 	return objects
+}
+
+// decodeGoldenFile decodes the objects of one file under testdata/golden.
+func decodeGoldenFile(t *testing.T, name, root string) []k8sruntime.Object {
+	t.Helper()
+	raw := string(readGoldenFile(t, name))
+	raw = strings.ReplaceAll(raw, rootPlaceholder, root)
+	raw = b64Placeholder.ReplaceAllStringFunc(raw, func(m string) string {
+		return base64.StdEncoding.EncodeToString(readGoldenFile(t, filepath.Join("certs", b64Placeholder.FindStringSubmatch(m)[1])))
+	})
+
+	var objects []k8sruntime.Object
+	reader := utilyaml.NewYAMLReader(bufio.NewReader(strings.NewReader(raw)))
+	for {
+		doc, err := reader.Read()
+		if err == io.EOF {
+			return objects
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(bytes.TrimSpace(doc)) == 0 {
+			continue
+		}
+		obj, gvk, err := scheme.Codecs.UniversalDeserializer().Decode(doc, nil, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		obj.GetObjectKind().SetGroupVersionKind(*gvk)
+		if s, ok := obj.(*corev1.Secret); ok && len(s.StringData) > 0 {
+			if s.Data == nil {
+				s.Data = map[string][]byte{}
+			}
+			for k, v := range s.StringData {
+				s.Data[k] = []byte(v)
+			}
+			s.StringData = nil
+		}
+		objects = append(objects, obj)
+	}
 }
 
 func metaAccessor(obj k8sruntime.Object) (metav1.Object, error) {
@@ -517,6 +604,13 @@ func (dp *recordingDataPlane) listen(t *testing.T) {
 	t.Cleanup(dp.close)
 }
 
+// reset forgets what was recorded so far (before the next step of a fixture).
+func (dp *recordingDataPlane) reset() {
+	dp.mu.Lock()
+	defer dp.mu.Unlock()
+	dp.calls, dp.posts, dp.streams, dp.tested = nil, nil, nil, nil
+}
+
 func (dp *recordingDataPlane) addCall(c string) {
 	dp.mu.Lock()
 	defer dp.mu.Unlock()
@@ -594,6 +688,52 @@ func collectGoldenArtefacts(t *testing.T, root string, dp *recordingDataPlane) m
 	}
 	out["lua-cfg.json"] = prettyJSON(t, normalise(root, luaCfg))
 
+	for name, content := range collectCalls(t, root, dp) {
+		out[name] = content
+	}
+	if !bytes.Contains(out["calls.txt"], []byte("/configuration/general ")) {
+		out["calls.txt"] = append(out["calls.txt"], "# POST /configuration/general: not sent by the controller (Lua reads lua-cfg.json)\n"...)
+	}
+
+	// Every file the controller left on disk. Content is normalised first so
+	// paths under the test root do not change the hash.
+	var files []string
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		content, err := os.ReadFile(path) //nolint:gosec // test-owned temporary directory
+		if err != nil {
+			return err
+		}
+		content = normalise(root, content)
+		files = append(files, fmt.Sprintf("%s %s size=%d sha256=%x",
+			strings.TrimPrefix(path, root), info.Mode().Perm(), len(content), sha256.Sum256(content)))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(files)
+	out["files.txt"] = []byte(strings.Join(files, "\n") + "\n")
+
+	return out
+}
+
+// collectCalls returns calls.txt and the bodies sent to Lua since the last reset.
+func collectCalls(t *testing.T, root string, dp *recordingDataPlane) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+
+	nginxConf, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("nginx.conf was not written: %v", err)
+	}
+
 	dp.mu.Lock()
 	defer dp.mu.Unlock()
 
@@ -629,36 +769,10 @@ func collectGoldenArtefacts(t *testing.T, root string, dp *recordingDataPlane) m
 	for _, c := range dp.calls {
 		fmt.Fprintln(&calls, string(normalise(root, []byte(c))))
 	}
-	if _, ok := seen["post-configuration-general.json"]; !ok {
-		fmt.Fprintln(&calls, "# POST /configuration/general: not sent by the controller (Lua reads lua-cfg.json)")
+	if len(dp.calls) == 0 {
+		fmt.Fprintln(&calls, "# nothing sent to NGINX")
 	}
 	out["calls.txt"] = calls.Bytes()
-
-	// Every file the controller left on disk. Content is normalised first so
-	// paths under the test root do not change the hash.
-	var files []string
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		content, err := os.ReadFile(path) //nolint:gosec // test-owned temporary directory
-		if err != nil {
-			return err
-		}
-		content = normalise(root, content)
-		files = append(files, fmt.Sprintf("%s %s size=%d sha256=%x",
-			strings.TrimPrefix(path, root), info.Mode().Perm(), len(content), sha256.Sum256(content)))
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sort.Strings(files)
-	out["files.txt"] = []byte(strings.Join(files, "\n") + "\n")
 
 	return out
 }

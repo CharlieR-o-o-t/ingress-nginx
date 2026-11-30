@@ -32,6 +32,22 @@ listening on the real ports 10246 (HTTP) and 10247 (stream socket).
 | `calls.txt` | `nginx -t`, `nginx -s reload`, the POSTs and the stream send, in order |
 | `files.txt` | every file the controller wrote: path, mode, size and sha256 |
 
+## Later syncs
+
+A fixture can list further steps in `goldenFixtures`. Each step starts from
+what the first sync left running (`runningConfig`, the files, the recorder),
+optionally replaces objects with the ones in `step-<name>.yaml` of the fixture
+(and waits until the store has seen them), syncs again and records only what
+that sync sends, as `step<N>-<name>-calls.txt` plus the bodies
+(`step<N>-<name>-post-*.json`, `step<N>-<name>-stream-configuration.json`).
+A step that sends nothing has `# nothing sent to NGINX` in its calls file.
+
+- `plain-http`: step 2 adds an endpoint to the `echo` EndpointSlice: only
+  `POST /configuration/backends`, no `nginx -t`, no reload, no servers POST.
+  Step 3 resyncs without changes: nothing is sent.
+- `tcp-udp`: step 2 adds an endpoint behind the UDP service: only the stream
+  socket send. Step 3 resyncs without changes: nothing is sent.
+
 The controller does not send `POST /configuration/general`: Lua reads
 `cfg.json` instead. `calls.txt` states that explicitly.
 
@@ -87,6 +103,9 @@ there is a change of what NGINX receives.
 ## Not covered
 
 - Process start (`nginx` without arguments) and `nginx -s quit` on shutdown.
+- Later syncs other than the two above: a certificate-only change (Secret
+  update, servers POST only), an Ingress change that needs a reload, and a
+  failing `nginx -t` or Lua POST.
 - `--enable-ssl-passthrough`, `ssl-session-ticket-key`
   (`/etc/ingress-controller/tickets.key`), `ssl-dh-param`, CRLs, GeoIP
   (`internal/nginx/maxmind.go`) downloads, global external auth.

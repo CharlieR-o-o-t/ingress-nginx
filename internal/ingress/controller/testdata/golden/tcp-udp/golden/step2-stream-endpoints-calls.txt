@@ -1,0 +1,1 @@
+SEND tcp://127.0.0.1:<stream-port> (stream configuration, JSON followed by "\r\n")

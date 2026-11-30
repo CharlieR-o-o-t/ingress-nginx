@@ -1,0 +1,21 @@
+# Step 2: one more ready endpoint behind the echo Service. Only the backends
+# change, so the controller must update Lua without nginx -t and reload.
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: echo-abcde
+  namespace: default
+  labels:
+    kubernetes.io/service-name: echo
+addressType: IPv4
+ports:
+- name: http
+  port: 8080
+  protocol: TCP
+endpoints:
+- addresses: ["10.244.0.10"]
+  conditions: {ready: true}
+- addresses: ["10.244.0.11"]
+  conditions: {ready: true}
+- addresses: ["10.244.0.12"]
+  conditions: {ready: true}
