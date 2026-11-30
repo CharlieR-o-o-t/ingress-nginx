@@ -202,8 +202,23 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string, dp *
 	}
 	t.Cleanup(func() { k8s.IngressPodDetails = oldPod })
 
+	// Two phases, so the controller ConfigMap is always parsed before any
+	// Ingress: everything except the Ingresses is preloaded, the Ingresses are
+	// created once the store has applied the ConfigMap. Preloading the
+	// Ingresses as well lets the ConfigMap and Ingress handlers run together:
+	// an Ingress can then be parsed against the default configuration (the
+	// ConfigMap handler re-syncs only the Ingresses already listed), and the
+	// race detector reports store.syncIngress against store.setConfig.
 	objects := loadGoldenObjects(t, fx.name, root)
-	client := fake.NewSimpleClientset(objects...)
+	var preload, ingresses []k8sruntime.Object
+	for _, obj := range objects {
+		if _, ok := obj.(*networkingv1.Ingress); ok {
+			ingresses = append(ingresses, obj)
+			continue
+		}
+		preload = append(preload, obj)
+	}
+	client := fake.NewSimpleClientset(preload...)
 
 	updateCh := channels.NewRingChannel(1024)
 	icConfig := &ingressclass.Configuration{
@@ -229,6 +244,15 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string, dp *
 	stopCh := make(chan struct{})
 	t.Cleanup(func() { close(stopCh) })
 	storer.Run(stopCh)
+	if hasObject(objects, "ConfigMap", goldenControllerNS, goldenConfigMap) {
+		// store.New already read the ConfigMap; its informer handler applies it
+		// again and then sends this event.
+		waitForStoreEvent(t, updateCh, func(e store.Event) bool {
+			cm, ok := e.Obj.(*corev1.ConfigMap)
+			return ok && e.Type == store.ConfigurationEvent && cm.Namespace == goldenControllerNS && cm.Name == goldenConfigMap
+		})
+	}
+	createGoldenIngresses(t, client, ingresses)
 	waitForStore(t, storer, updateCh, storeExpectations(fx, objects))
 
 	tpl, err := ngx_template.NewTemplate(templatePath)
@@ -307,6 +331,41 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string, dp *
 	}
 
 	return out
+}
+
+// createGoldenIngresses creates the Ingresses through the client, in fixture
+// order. The fake clientset does not replay objects created before a watch
+// starts, so it waits for the Ingress informer's watch first.
+func createGoldenIngresses(t *testing.T, client *fake.Clientset, ingresses []k8sruntime.Object) {
+	t.Helper()
+	if len(ingresses) == 0 {
+		return
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for !hasWatch(client, "ingresses") {
+		if time.Now().After(deadline) {
+			t.Fatal("the store did not start watching Ingresses")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, obj := range ingresses {
+		ing, ok := obj.(*networkingv1.Ingress)
+		if !ok {
+			t.Fatalf("%T is not an Ingress", obj)
+		}
+		if _, err := client.NetworkingV1().Ingresses(ing.Namespace).Create(context.TODO(), ing, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("creating Ingress %s/%s: %v", ing.Namespace, ing.Name, err)
+		}
+	}
+}
+
+func hasWatch(client *fake.Clientset, resource string) bool {
+	for _, a := range client.Actions() {
+		if a.GetVerb() == "watch" && a.GetResource().Resource == resource {
+			return true
+		}
+	}
+	return false
 }
 
 // applyGoldenUpdate replaces existing objects with the ones in the file name and waits

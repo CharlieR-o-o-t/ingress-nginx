@@ -16,7 +16,13 @@ Each fixture directory holds:
 The objects go into a fake clientset and through the real code: `store.New`
 and its informers and annotation parsers, then `syncIngress` -> `OnUpdate`
 (template, Lua and OpenTelemetry config, `nginx -t`, write, reload) ->
-`configureDynamically`. Only the nginx binary is replaced: the real
+`configureDynamically`. The objects are loaded in two phases: everything but
+the Ingresses is preloaded, and the Ingresses are created through the client
+once the store has applied the controller ConfigMap. Every Ingress is
+therefore parsed against the fixture configuration, and the ConfigMap and
+Ingress handlers of the store never run at the same time (with everything
+preloaded, `go test -race` reports `store.syncIngress` against
+`store.setConfig`). Only the nginx binary is replaced: the real
 `NginxCommand` runs with `Binary` pointed at a stub script, so the `nginx`
 lines in `calls.txt` carry the argv `NginxCommand` builds. The Lua endpoints
 are a recorder. It listens on two free ports, opened once for the whole test
