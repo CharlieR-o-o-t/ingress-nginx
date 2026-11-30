@@ -66,6 +66,11 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 	})
 
 	ginkgo.It("an agent presenting another IngressController's token or a wrong audience gets no config", func() {
+		agentSA := f.NginxPod().Spec.ServiceAccountName
+		if agentSA == "" {
+			agentSA = "default"
+		}
+
 		ginkgo.By("requesting a token for a service account of another IngressController")
 		otherSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "other-ingress-controller", Namespace: f.Namespace}}
 		_, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).Create(context.TODO(), otherSA, metav1.CreateOptions{})
@@ -76,8 +81,10 @@ var _ = ginkgo.PDescribe("[Security] [Split] data plane without Kubernetes API c
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotEmpty(ginkgo.GinkgoT(), otherToken.Status.Token)
 
-		ginkgo.By("requesting a token with a wrong audience")
-		wrongAudience, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).CreateToken(context.TODO(), otherSA.Name,
+		ginkgo.By("requesting a token with a wrong audience for the agent's own service account")
+		// Same identity as the agent, only the audience differs: a refusal can
+		// only come from the audience check.
+		wrongAudience, err := f.KubeClientSet.CoreV1().ServiceAccounts(f.Namespace).CreateToken(context.TODO(), agentSA,
 			&authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{Audiences: []string{"not-ingress-nginx"}}}, metav1.CreateOptions{})
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotEmpty(ginkgo.GinkgoT(), wrongAudience.Status.Token)
