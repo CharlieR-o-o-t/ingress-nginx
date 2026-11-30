@@ -1,3 +1,14 @@
+# Maintained fork
+
+The upstream [kubernetes/ingress-nginx](https://github.com/kubernetes/ingress-nginx) project was retired in March 2026.
+Many clusters still depend on ingress-nginx and cannot move off it quickly, so I decided to keep maintaining it here:
+
+* security fixes and a current NGINX release;
+* a control plane / data plane split, so that the NGINX pods no longer hold Kubernetes API credentials;
+* container images published to `ghcr.io/charlier-o-o-t` (work in progress).
+
+Issues and pull requests are welcome in this repository. The sections below are the upstream README as of its last release (v1.15.1).
+
 # Ingress NGINX Retirement
 
 ## Retiring
