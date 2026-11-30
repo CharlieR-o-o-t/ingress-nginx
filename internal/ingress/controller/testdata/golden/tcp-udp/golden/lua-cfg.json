@@ -1,0 +1,18 @@
+{
+  "enable_metrics": false,
+  "listen_ports": {
+    "https": "443",
+    "status_port": "10246",
+    "ssl_proxy": "442"
+  },
+  "use_forwarded_headers": false,
+  "use_proxy_protocol": false,
+  "is_ssl_passthrough_enabled": false,
+  "http_redirect_code": 308,
+  "enable_ocsp": false,
+  "monitor_batch_max_size": 10000,
+  "hsts": true,
+  "hsts_max_age": "31536000",
+  "hsts_include_subdomains": true,
+  "hsts_preload": false
+}

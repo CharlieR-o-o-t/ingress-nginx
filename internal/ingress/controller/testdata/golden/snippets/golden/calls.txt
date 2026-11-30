@@ -1,0 +1,6 @@
+test nginx -c /tmp/nginx/nginx-cfg<random> -t (tested content #1)
+exec nginx -c /etc/nginx/nginx.conf -s reload
+POST http://127.0.0.1:<status-port>/configuration/backends content-type=application/json
+SEND tcp://127.0.0.1:<stream-port> (stream configuration)
+POST http://127.0.0.1:<status-port>/configuration/servers content-type=application/json
+# POST /configuration/general: not sent by the controller (Lua reads lua-cfg.json)

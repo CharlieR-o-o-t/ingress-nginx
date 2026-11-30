@@ -97,8 +97,11 @@ func rlimitMaxNumFiles() int {
 	return int(rLimit.Max)
 }
 
-const (
-	defBinary  = "/usr/bin/nginx"
+const defBinary = "/usr/bin/nginx"
+
+// cfgPath and luaCfgPath are the files the controller hands to NGINX/Lua.
+// They are variables only so tests can redirect them; nothing changes them at runtime.
+var (
 	cfgPath    = "/etc/nginx/nginx.conf"
 	luaCfgPath = "/etc/nginx/lua/cfg.json"
 )

@@ -1,0 +1,30 @@
+[
+  {
+    "name": "upstream-default-backend",
+    "port": 0,
+    "sslPassthrough": false,
+    "endpoints": [
+      {
+        "address": "127.0.0.1",
+        "port": "8181"
+      }
+    ],
+    "sessionAffinityConfig": {
+      "name": "",
+      "mode": "",
+      "cookieSessionAffinity": {
+        "name": ""
+      }
+    },
+    "upstreamHashByConfig": {},
+    "noServer": false,
+    "trafficShapingPolicy": {
+      "weight": 0,
+      "weightTotal": 0,
+      "header": "",
+      "headerValue": "",
+      "headerPattern": "",
+      "cookie": ""
+    }
+  }
+]

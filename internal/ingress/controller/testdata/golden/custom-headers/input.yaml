@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+data:
+  add-headers: ingress-nginx/custom-response-headers
+  proxy-set-headers: ingress-nginx/custom-proxy-headers
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: custom-response-headers
+  namespace: ingress-nginx
+data:
+  X-Response-One: one
+  X-Response-Two: two
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: custom-proxy-headers
+  namespace: ingress-nginx
+data:
+  X-Proxy-One: one
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: custom-headers
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000901
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: headers.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: echo
+            port:
+              number: 80

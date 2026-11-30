@@ -1,0 +1,34 @@
+# Started with --default-ssl-certificate=ingress-nginx/default-cert.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: default-cert
+  namespace: ingress-nginx
+  uid: 00000000-0000-0000-0000-000000000301
+type: kubernetes.io/tls
+data:
+  tls.crt: "@B64:default.crt@"
+  tls.key: "@B64:default.key@"
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: default-cert
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000302
+spec:
+  ingressClassName: nginx
+  tls:
+  # no secretName: the default certificate is used
+  - hosts: [default.example.com]
+  rules:
+  - host: default.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: echo
+            port:
+              number: 80

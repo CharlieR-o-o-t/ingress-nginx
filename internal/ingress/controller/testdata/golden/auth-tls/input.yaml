@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tls-example
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000501
+type: kubernetes.io/tls
+data:
+  tls.crt: "@B64:server.crt@"
+  tls.key: "@B64:server.key@"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: client-ca
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000502
+type: Opaque
+data:
+  ca.crt: "@B64:ca.crt@"
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: auth-tls
+  namespace: default
+  uid: 00000000-0000-0000-0000-000000000503
+  annotations:
+    nginx.ingress.kubernetes.io/auth-tls-secret: default/client-ca
+    nginx.ingress.kubernetes.io/auth-tls-verify-client: "on"
+    nginx.ingress.kubernetes.io/auth-tls-verify-depth: "2"
+    nginx.ingress.kubernetes.io/auth-tls-pass-certificate-to-upstream: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts: [auth-tls.example.com]
+    secretName: tls-example
+  rules:
+  - host: auth-tls.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: echo
+            port:
+              number: 80
