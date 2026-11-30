@@ -181,7 +181,7 @@ jobs:
           needs.changes.outputs.baseimage == 'true'
         run: |
             export TAG=$(cat images/nginx/TAG)
-            cd images/nginx/rootfs && docker buildx build --platform=${{ env.PLATFORMS }} --load -t registry.k8s.io/ingress-nginx/nginx:${TAG} .
+            cd images/nginx/rootfs && docker buildx build --platform=${{ env.PLATFORMS }} --load -t ghcr.io/charlier-o-o-t/ingress-nginx/nginx:${TAG} .
 
       - name: Build images
         env:
@@ -191,7 +191,13 @@ jobs:
         run: |
           echo "building images..."
           export TAGNGINX=$(cat images/nginx/TAG)
-          make BASE_IMAGE=registry.k8s.io/ingress-nginx/nginx:${TAGNGINX} clean-image build image image-chroot
+          BASE=ghcr.io/charlier-o-o-t/ingress-nginx/nginx:${TAGNGINX}
+          # Until this fork has published its own NGINX base image, fall back to the last upstream one.
+          if ! docker image inspect "${BASE}" >/dev/null 2>&1 && ! docker manifest inspect "${BASE}" >/dev/null 2>&1; then
+            BASE=registry.k8s.io/ingress-nginx/nginx:${TAGNGINX}
+          fi
+          echo "NGINX base image: ${BASE}"
+          make BASE_IMAGE=${BASE} clean-image build image image-chroot
           make -C test/e2e-image image
 
           echo "creating images cache..."

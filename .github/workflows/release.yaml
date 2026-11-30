@@ -1,0 +1,66 @@
+name: Release controller images
+
+# Builds and pushes the multi-arch controller and controller-chroot images to
+# ghcr.io/charlier-o-o-t/ingress-nginx when a controller-v* tag is pushed.
+# The tag must match the TAG file (controller-v1.2.3 <-> v1.2.3).
+
+on:
+  push:
+    tags:
+      - 'controller-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and push
+    if: github.repository == 'CharlieR-o-o-t/ingress-nginx'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Check tag against TAG file
+        if: github.ref_type == 'tag'
+        run: |
+          want="controller-$(cat TAG)"
+          if [ "${GITHUB_REF_NAME}" != "${want}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match the TAG file (${want})"
+            exit 1
+          fi
+
+      - name: Get go version
+        run: echo "GOLANG_VERSION=$(cat GOLANG_VERSION)" >> $GITHUB_ENV
+
+      - name: Set up Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: ${{ env.GOLANG_VERSION }}
+          check-latest: true
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        with:
+          version: latest
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@b45d80f862d83dbcd57f89517bcf500b2ab88fb2 # v4.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Release
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_ID: ${{ github.run_id }}
+          REPO_INFO: https://github.com/${{ github.repository }}
+        run: make release
