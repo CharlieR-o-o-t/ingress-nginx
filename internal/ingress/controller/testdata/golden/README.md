@@ -114,6 +114,11 @@ there is a change of what NGINX receives.
 - `--enable-ssl-passthrough`, `ssl-session-ticket-key`
   (`/etc/ingress-controller/tickets.key`), `ssl-dh-param`, CRLs, GeoIP
   (`internal/nginx/maxmind.go`) downloads, global external auth.
+- The wiring in `NewNGINXController` and the flag parsing before it. The test
+  builds `NGINXController` by hand (listen ports, resolver, monitor batch
+  size, internal logger address), and `goldenFakeCertificate` repeats the
+  store steps of `ssl.GetFakeSSLCert` with a static key pair. The values match
+  the flag defaults today; a change in that wiring does not show up here.
 - The admission webhook path (`CheckIngress`, which also runs `nginx -t`).
 - Metrics sent by Lua to the controller's socket (that direction is
   NGINX -> controller).

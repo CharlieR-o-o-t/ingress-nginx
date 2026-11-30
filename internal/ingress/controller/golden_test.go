@@ -226,6 +226,9 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string) map[
 		t.Fatal(err)
 	}
 
+	// Built by hand, not by NewNGINXController (which reads the host resolver,
+	// generates a fake certificate and starts NGINX): the values follow the
+	// flag defaults. The README lists this under "Not covered".
 	dp := &recordingDataPlane{streamDone: make(chan struct{}, 1)}
 	cmd := newRecordingNginxCommand(t, dp)
 	n := &NGINXController{
