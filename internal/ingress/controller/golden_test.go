@@ -605,24 +605,17 @@ func storeExpectations(fx *goldenFixture, objects []k8sruntime.Object) []storeEx
 	if fx.defaultSSLCertificate != "" {
 		exp = append(exp, localSSLCert(fx.defaultSSLCertificate))
 	}
+	// The controller ConfigMap needs no expectation here: runGoldenFixture waits
+	// for the store to apply it before it creates the Ingresses.
 	for _, obj := range objects {
-		switch o := obj.(type) {
-		case *corev1.ConfigMap:
-			// The controller ConfigMap is parsed by the event handler: wait for
-			// a pinned value whose default differs (runtime.NumCPU).
-			if o.Namespace == goldenControllerNS && o.Name == goldenConfigMap {
-				want := o.Data["worker-processes"]
-				exp = append(exp, storeExpectation{
-					what: "worker-processes " + want + " from the controller ConfigMap",
-					ok:   func(s store.Storer) bool { return s.GetBackendConfiguration().WorkerProcesses == want },
-				})
-			}
-		case *networkingv1.Ingress:
-			// TLS Secrets of an Ingress are synced to disk after the Ingress is listed.
-			for _, tls := range o.Spec.TLS {
-				if tls.SecretName != "" && hasObject(objects, "Secret", o.Namespace, tls.SecretName) {
-					exp = append(exp, localSSLCert(o.Namespace+"/"+tls.SecretName))
-				}
+		ing, ok := obj.(*networkingv1.Ingress)
+		if !ok {
+			continue
+		}
+		// TLS Secrets of an Ingress are synced to disk after the Ingress is listed.
+		for _, tls := range ing.Spec.TLS {
+			if tls.SecretName != "" && hasObject(objects, "Secret", ing.Namespace, tls.SecretName) {
+				exp = append(exp, localSSLCert(ing.Namespace+"/"+tls.SecretName))
 			}
 		}
 	}
