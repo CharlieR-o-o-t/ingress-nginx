@@ -58,6 +58,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -146,6 +147,11 @@ func TestGoldenDataPlane(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// The modes in files.txt are what the controller asks for, filtered by the
+	// umask: pin the usual one (the CA file is written 0644, 0600 under 077).
+	oldUmask := syscall.Umask(0o022)
+	t.Cleanup(func() { syscall.Umask(oldUmask) })
 
 	// Subtests run sequentially: they share the Lua ports and package globals.
 	for i := range goldenFixtures {

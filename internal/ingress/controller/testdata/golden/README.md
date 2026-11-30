@@ -85,6 +85,9 @@ Inputs pinned instead of normalised (in `common.yaml` and the test):
 - `worker-processes`, `max-worker-open-files`: the defaults come from
   `runtime.NumCPU` and `RLIMIT_NOFILE`.
 - `disable-ipv6-dns`: the default depends on IPv6 support of the host.
+- The process umask is set to `022` for the test: the modes in `files.txt` are
+  the controller's modes filtered by it (the CA file is `0644` with `022`,
+  `0600` with `077`).
 - Resolver (`10.96.0.10`) and `isIPV6Enabled=false`: read from the host in
   `NewNGINXController`.
 - The fake (catch-all) certificate is built from `certs/fake.*` instead of
