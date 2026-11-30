@@ -1,4 +1,4 @@
 /etc/ingress-controller/ssl/default-fake-certificate.pem -rwx------ size=2921 sha256=74819ca98d8878b4fa03f4c9d025624f8b7189958736b18473a12c4f8a07ef24
 /etc/ingress-controller/telemetry/opentelemetry.toml -rwx------ size=420 sha256=12c99660fd214faac99a75191ae0d09e95cf9e574b125ce1388c366165e88186
 /etc/nginx/lua/cfg.json -rwx------ size=353 sha256=4cad9d4457d339cc57f3515ffefba50684a64d3ecbfe057548f875eec7cd6ade
-/etc/nginx/nginx.conf -rwx------ size=14866 sha256=26679df6a09ab70ffcad042a70352abbe88a6ca0b6756b68d19c09a57b74396f
+/etc/nginx/nginx.conf -rwx------ size=14913 sha256=f2ce04bc533cb4d7992debce87de1f2d808578e5213082350fa5ce77d0dc408b

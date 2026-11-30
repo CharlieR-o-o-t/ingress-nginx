@@ -6,6 +6,7 @@ metadata:
 data:
   add-headers: ingress-nginx/custom-response-headers
   proxy-set-headers: ingress-nginx/custom-proxy-headers
+  global-allowed-response-headers: X-Location-One
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -24,12 +25,23 @@ metadata:
 data:
   X-Proxy-One: one
 ---
+# referenced by the custom-headers annotation (same namespace as the Ingress)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: location-headers
+  namespace: default
+data:
+  X-Location-One: one
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: custom-headers
   namespace: default
   uid: 00000000-0000-0000-0000-000000000901
+  annotations:
+    nginx.ingress.kubernetes.io/custom-headers: default/location-headers
 spec:
   ingressClassName: nginx
   rules:
