@@ -495,9 +495,17 @@ func (dp *recordingDataPlane) listen(t *testing.T) {
 				dp.streamDone <- struct{}{}
 				continue
 			}
+			// The payload is recorded byte for byte: the JSON document goes to
+			// stream-configuration.json, the bytes after it (the terminator Lua
+			// reads up to) are written into calls.txt.
+			_, trailer, err := splitStreamPayload(payload)
+			if err != nil {
+				t.Errorf("stream configuration %q: %v", payload, err)
+				continue
+			}
 			dp.mu.Lock()
 			dp.streams = append(dp.streams, payload)
-			dp.calls = append(dp.calls, "SEND tcp://127.0.0.1:<stream-port> (stream configuration)")
+			dp.calls = append(dp.calls, fmt.Sprintf("SEND tcp://127.0.0.1:<stream-port> (stream configuration, JSON followed by %q)", trailer))
 			dp.mu.Unlock()
 		}
 	}()
@@ -536,6 +544,22 @@ func (dp *recordingDataPlane) flushStream() error {
 	case <-time.After(10 * time.Second):
 		return fmt.Errorf("stream recorder did not drain")
 	}
+}
+
+// splitStreamPayload splits what the controller sent to the stream socket into
+// the JSON document and the bytes that follow it. Nothing is trimmed: leading
+// bytes before the document are an error, trailing ones are returned as is.
+func splitStreamPayload(payload []byte) (doc, trailer []byte, err error) {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	var v json.RawMessage
+	if err := dec.Decode(&v); err != nil {
+		return nil, nil, err
+	}
+	end := int(dec.InputOffset())
+	if !bytes.Equal(payload[:end], v) {
+		return nil, nil, fmt.Errorf("unexpected bytes before the JSON document")
+	}
+	return payload[:end], payload[end:], nil
 }
 
 var (
@@ -594,7 +618,11 @@ func collectGoldenArtefacts(t *testing.T, root string, dp *recordingDataPlane) m
 		if i > 0 {
 			name = fmt.Sprintf("stream-configuration.%d.json", i+1)
 		}
-		out[name] = prettyJSON(t, normalise(root, bytes.TrimSpace(s)))
+		doc, _, err := splitStreamPayload(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[name] = prettyJSON(t, normalise(root, doc))
 	}
 
 	var calls bytes.Buffer

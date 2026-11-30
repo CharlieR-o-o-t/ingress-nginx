@@ -55,7 +55,11 @@ Applied to every recorded artefact (`normalise` in the test), nothing else:
 4. **`backlog=`** in `listen` directives becomes `<somaxconn>`: it is read from
    `/proc/sys/net/core/somaxconn` of the host.
 5. **JSON layout.** JSON artefacts are re-indented with `json.Indent`
-   (whitespace only; key order and values are untouched).
+   (whitespace only; key order and values are untouched). The stream socket
+   payload is split, not trimmed: the JSON document goes to
+   `stream-configuration.json`, and the bytes after it (the `"\r\n"`
+   terminator Lua reads up to) are written verbatim into the `SEND` line of
+   `calls.txt`.
 6. **Ports** in `calls.txt` are written as `<status-port>` / `<stream-port>`.
 
 Inputs pinned instead of normalised (in `common.yaml` and the test):
