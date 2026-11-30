@@ -52,6 +52,10 @@ optionally replaces objects with the ones in `step-<name>.yaml` of the fixture
 that sync sends, as `step<N>-<name>-calls.txt` plus the bodies
 (`step<N>-<name>-post-*.json`, `step<N>-<name>-stream-configuration.json`).
 A step that sends nothing has `# nothing sent to NGINX` in its calls file.
+`nginx.conf`, `lua-cfg.json` and `files.txt` are compared with the state
+before the step and recorded as `step<N>-<name>-<file>` only when the step
+changed them. No step has such a file today: a dynamic-only sync that
+rewrote a file would produce one and fail the test.
 
 - `plain-http`: step 2 adds an endpoint to the `echo` EndpointSlice: only
   `POST /configuration/backends`, no `nginx -t`, no reload, no servers POST.

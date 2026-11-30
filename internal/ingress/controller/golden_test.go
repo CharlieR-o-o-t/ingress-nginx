@@ -315,9 +315,12 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string, dp *
 	runSync()
 	out := collectGoldenArtefacts(t, root, dp)
 
-	// Later syncs start from what the first one left running. Only what they
-	// send is recorded: an endpoints-only change must reach Lua without
-	// nginx -t and reload, a resync without changes must send nothing.
+	// Later syncs start from what the first one left running. What they send
+	// is recorded: an endpoints-only change must reach Lua without nginx -t
+	// and reload, a resync without changes must send nothing. nginx.conf,
+	// lua-cfg.json and files.txt are recorded for a step only when the step
+	// changed them, so a sync that rewrites a file shows up as a new golden.
+	state := collectState(t, root)
 	for i, step := range fx.steps {
 		dp.reset()
 		if step.update != "" {
@@ -328,6 +331,13 @@ func runGoldenFixture(t *testing.T, fx *goldenFixture, templatePath string, dp *
 		for name, content := range collectCalls(t, root, dp) {
 			out[prefix+name] = content
 		}
+		next := collectState(t, root)
+		for name, content := range next {
+			if !bytes.Equal(content, state[name]) {
+				out[prefix+name] = content
+			}
+		}
+		state = next
 	}
 
 	return out
@@ -914,6 +924,20 @@ func normalise(root string, b []byte) []byte {
 
 func collectGoldenArtefacts(t *testing.T, root string, dp *recordingDataPlane) map[string][]byte {
 	t.Helper()
+	out := collectState(t, root)
+	for name, content := range collectCalls(t, root, dp) {
+		out[name] = content
+	}
+	if !bytes.Contains(out["calls.txt"], []byte("/configuration/general ")) {
+		out["calls.txt"] = append(out["calls.txt"], "# POST /configuration/general: not sent by the controller (Lua reads lua-cfg.json)\n"...)
+	}
+	return out
+}
+
+// collectState returns what the controller left on disk: nginx.conf,
+// lua-cfg.json and files.txt.
+func collectState(t *testing.T, root string) map[string][]byte {
+	t.Helper()
 	out := map[string][]byte{}
 
 	nginxConf, err := os.ReadFile(cfgPath)
@@ -927,13 +951,6 @@ func collectGoldenArtefacts(t *testing.T, root string, dp *recordingDataPlane) m
 		t.Fatalf("lua cfg.json was not written: %v", err)
 	}
 	out["lua-cfg.json"] = prettyJSON(t, normalise(root, luaCfg))
-
-	for name, content := range collectCalls(t, root, dp) {
-		out[name] = content
-	}
-	if !bytes.Contains(out["calls.txt"], []byte("/configuration/general ")) {
-		out["calls.txt"] = append(out["calls.txt"], "# POST /configuration/general: not sent by the controller (Lua reads lua-cfg.json)\n"...)
-	}
 
 	// Every file the controller left on disk. Content is normalised first so
 	// paths under the test root do not change the hash.
