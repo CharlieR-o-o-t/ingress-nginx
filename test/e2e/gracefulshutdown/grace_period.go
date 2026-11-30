@@ -57,7 +57,7 @@ var _ = framework.IngressNginxDescribe("[Shutdown] Grace period shutdown", func(
 
 		assert.Nil(ginkgo.GinkgoT(), err, "updating ingress controller deployment flags")
 
-		ip := f.GetNginxPodIP()
+		ip := f.GetControllerPodIP()
 
 		err = f.VerifyHealthz(ip, http.StatusOK)
 		assert.Nil(ginkgo.GinkgoT(), err)

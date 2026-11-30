@@ -73,7 +73,7 @@ var _ = framework.IngressNginxDescribe("[Lua] dynamic certificates", func() {
 
 		time.Sleep(waitForLuaSync)
 
-		ip := f.GetNginxPodIP()
+		ip := f.GetControllerPodIP()
 		mf, err := f.GetMetric("nginx_ingress_controller_success", ip)
 		assert.Nil(ginkgo.GinkgoT(), err)
 		assert.NotNil(ginkgo.GinkgoT(), mf)
@@ -188,7 +188,7 @@ var _ = framework.IngressNginxDescribe("[Lua] dynamic certificates", func() {
 
 			ensureHTTPSRequest(f, fmt.Sprintf("%s?id=dummy_log_splitter_foo_bar", f.GetURL(framework.HTTPS)), host, host)
 
-			ip := f.GetNginxPodIP()
+			ip := f.GetControllerPodIP()
 			mf, err := f.GetMetric("nginx_ingress_controller_success", ip)
 			assert.Nil(ginkgo.GinkgoT(), err)
 			assert.NotNil(ginkgo.GinkgoT(), mf)

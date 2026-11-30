@@ -71,7 +71,7 @@ var _ = framework.IngressNginxDescribeSerial("[TopologyHints] topology aware rou
 		}
 
 		dbgCmd := "/dbg backends all"
-		status, err := f.ExecIngressPod(dbgCmd)
+		status, err := f.ExecNginxPod(dbgCmd)
 		assert.Nil(ginkgo.GinkgoT(), err)
 		var backends []map[string]interface{}
 		err = json.Unmarshal([]byte(status), &backends)
