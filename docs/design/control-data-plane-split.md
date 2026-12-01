@@ -239,7 +239,8 @@ client, and nothing builds it. It becomes the agent's entry point (PR 6).
 and holds the static Go binary plus `nginx.tmpl`: no shell, no nginx, no Lua.
 That satisfies spec 3 by construction and closes the "renamed binary" gap
 (9.3). It mounts the API token (normal automount), the agent-server TLS
-Secret and the webhook TLS Secret. Two or more replicas, with a PDB.
+Secret (created before the Deployment by the bootstrap Job, 4.5) and the
+webhook TLS Secret. Two or more replicas, with a PDB.
 
 **Data plane pod**: one container, `controller`. The name is kept so existing
 probes, `kubectl logs` habits, dashboards and e2e accessors keep working. In
@@ -479,11 +480,25 @@ several control plane replicas, each would render different PEM bytes into
 reconnects to another replica would then see a changed file and body without
 any change in the cluster.
 
-Decision: the control plane leader creates the fake certificate once and keeps
-it in a Secret in its own namespace (`ingress-nginx-fake-certificate`;
-`--fake-certificate-secret` overrides the name). Every replica reads the same
-Secret. The golden tests already use a static fake certificate
-(`testdata/golden/certs/fake.*`), so nothing changes there.
+Decision: fake certificates are generated once and kept in a Secret in the
+control plane namespace (`ingress-nginx-fake-certificates`;
+`--fake-certificate-secret` overrides the name), with **one key pair per
+IngressController** (keys `<entry>.crt` and `<entry>.key`; the implicit entry
+is `default`). A single shared pair would put the same private key into
+every tenant's data plane; it is a self-signed catch-all nobody should
+trust, but it is still key material shared across IngressControllers, which
+1.2 rules out, and per-entry pairs cost nothing.
+
+- The bootstrap Job (4.5) creates the Secret with the implicit entry's pair.
+- The leader adds a pair when a registry entry appears and removes it when
+  the entry is removed (`update` on that one named Secret).
+- Every replica reads the same Secret, so all replicas render the same bytes.
+
+This lives only in split mode. In legacy mode the controller keeps
+generating its fake certificate per process, and the pod that runs NGINX
+gets no Secret write permission (section 10). The golden tests already use a
+static fake certificate (`testdata/golden/certs/fake.*`), so nothing changes
+there.
 
 ### 3.8 Deployment topologies
 
@@ -525,7 +540,8 @@ platform namespace; tenant entries serve their own classes.
   (`--election-id`), does the cluster-wide singletons:
   - Ingress status updates for every IngressController (the status syncer
     from `internal/ingress/status`, one per entry);
-  - creating the fake certificate and the agent TLS material;
+  - renewing the agent TLS material, distributing the client Secret to data
+    plane namespaces and adding per-entry fake certificates (3.7, 4.5);
   - the `OnStartedLeading` metrics.
 - Today each controller instance elects its own leader. One Lease for all
   entries replaces that: status writes are cheap, and one writer per Ingress
@@ -840,42 +856,101 @@ turn into a TokenReview storm.
 The admission webhook keeps its own certificate. The chart still offers
 `kube-webhook-certgen` or cert-manager, so nothing changes for the webhook.
 
-For the agent endpoint, the default is **self-generated**, like the webhook
-today and like NGF's `cmd/gateway/certs.go`:
+**Certificate profile.** The agent endpoint uses its own PKI, pinned here
+rather than inherited from NGF. NGF's `generateCert` (`cmd/gateway/certs.go`
+~:112-126) sets no `ExtKeyUsage`, gives the client certificate a DNS SAN and
+signs server and client leaves with one CA. Here the client certificate and
+its key sit in every data plane namespace and inside every NGINX container,
+so with that profile a holder of the client key would be close to presenting
+it as a server to another tenant's agent and pushing it a configuration.
+Instead:
 
-- On start, the control plane leader ensures the Secret
-  `ingress-nginx-control-plane-tls` in its namespace: a CA, plus a server
-  certificate for `ingress-nginx-control-plane.<ns>.svc` and
-  `ingress-nginx-control-plane.<ns>.svc.cluster.local`.
-- It also ensures the client certificate (one, shared) in the Secret
-  `ingress-nginx-agent-tls` in its own namespace.
-- Leaf certificates last one year and are renewed at two thirds of their
-  lifetime; the CA lasts ten years.
-- CA rotation uses an overlap bundle: the new CA is added to the trust
-  bundles, leaves are re-issued, and the old CA is removed one rotation later.
+| | Server leaf | Client leaf |
+| --- | --- | --- |
+| Signed by | **server CA** | **client CA** (a different CA) |
+| `ExtKeyUsage` | `serverAuth` only | `clientAuth` only |
+| SAN | DNS `ingress-nginx-control-plane.<ns>.svc` and `.svc.cluster.local` | none; subject CN `ingress-nginx-agent` |
+| Key | ECDSA P-256 | ECDSA P-256 |
+| Lifetime | 1 year, renewed at 2/3 | 1 year, renewed at 2/3 |
+| Trusted by | agents (`RootCAs` = server CA only) | control plane (`ClientCAs` = client CA only) |
 
-**Getting the client Secret into tenant namespaces.** NGF copies it per
+Both CAs last ten years, and their keys never leave the control plane
+namespace. Go's `crypto/tls` checks the EKU on both sides, so the client
+leaf fails as a server certificate twice: wrong CA and wrong EKU. 9.2 tests
+both directions.
+
+**Bootstrap: a Helm hook Job, as NGF does.** NGF does not generate the
+material in the control plane on start; `cmd/gateway/certs.go` runs in a
+pre-install/pre-upgrade hook Job (`charts/nginx-gateway-fabric/templates/certs-job.yaml`)
+before the Deployment exists. The webhook's `kube-webhook-certgen` Job works
+the same way. Here:
+
+- A pre-install/pre-upgrade hook Job runs the control plane image with the
+  `certs` subcommand (no shell needed). If absent, it creates in the control
+  plane namespace:
+  - `ingress-nginx-control-plane-pki`: both CA certificates and keys;
+  - `ingress-nginx-control-plane-tls`: the server leaf and the client CA
+    certificate;
+  - `ingress-nginx-fake-certificates`: the implicit entry's fake certificate
+    (3.7);
+
+  and, for topology A, `ingress-nginx-agent-tls` in the release namespace:
+  the client leaf and the server CA certificate. It never overwrites valid
+  material, so re-running it on every upgrade is safe.
+- The control plane Deployment mounts `ingress-nginx-control-plane-tls`
+  non-optional. The Secret exists before the first pod is created, so every
+  replica, not only the leader, can serve from its first start, and there is
+  no leader-creates-what-it-mounts cycle.
+- Static manifests (`deploy/static/provider/*`, 8.5) contain the same Job
+  as a plain Job. Until it has run, control plane pods wait in
+  `ContainerCreating`.
+- After bootstrap, the **leader** renews leaves at two thirds of their
+  lifetime and rotates CAs with an overlap bundle (the new CA is added to the
+  trust bundles, leaves are re-issued, the old CA is removed one rotation
+  later). It only updates the named Secrets above.
+
+**Getting the client Secret into tenant namespaces** (topology B, and
+tenant-only releases with `dataPlane.controlPlaneAddress`). NGF copies it per
 Gateway with its provisioner (`buildNginxSecrets`, `objects.go` ~:708). We
-have no provisioner, and a cluster-wide `secrets: create/update` grant would
-widen the control plane's write access to every namespace. Instead:
+have no provisioner, and Kubernetes cannot restrict `create` by name, so a
+`secrets: create` grant in a tenant namespace would let the control plane
+create any Secret there, including ServiceAccount token Secrets. Instead:
 
-- The data plane chart pre-creates an empty Secret `ingress-nginx-agent-tls`
-  in its namespace.
-- It also creates a Role allowing `get`/`update` on that one `resourceName`,
+- The data plane chart creates the Secret `ingress-nginx-agent-tls`
+  **without a `data` field**, with the annotation
+  `ingress-nginx.k8s.io/agent-tls: control-plane-managed`, and a Role
+  allowing `get`, `watch`, `update` and `patch` on that one `resourceName`,
   bound to the control plane's ServiceAccount.
-- The control plane leader fills in that Secret, and refreshes it, for every
-  registry entry. Kubernetes cannot restrict `create` by name, so the chart
-  must create the Secret; `update` it can restrict.
+- The control plane leader fills `data` (client leaf, client key, server CA)
+  for every registry entry, watches the named Secret in each entry's
+  namespace and refills it whenever it is emptied or stale.
+- **GitOps and `helm upgrade`.** A plain upgrade or a GitOps self-heal
+  applies a manifest that has no `data`. Both client-side apply (three-way
+  merge against `last-applied-configuration`) and server-side apply (field
+  ownership) leave fields they do not manage alone, so they do not empty
+  the Secret. Replacing the object (`helm upgrade --force`, a GitOps
+  "replace" sync option, delete and recreate) does empty it; the leader's
+  watch refills it within seconds. The chart does not use Helm `lookup` for
+  this, because GitOps renderers run without cluster access.
+- While the files are empty or invalid, the agent keeps using the last valid
+  client certificate it loaded, and NGINX is not affected either way.
 
-Option: `controlPlane.agentTLS.certManager.enabled`. An Issuer in each
-namespace issues the client certificate, and trust-manager (or the chart)
-distributes the CA bundle. The client certificate only keeps strangers off
-the endpoint (identity is the token), so any client certificate from the
-right CA is acceptable.
+Option: `controlPlane.agentTLS.certManager.enabled`. Two CA Issuers in the
+control plane namespace (server CA and client CA) issue both leaves there
+with the profile above; the leader distributes the client leaf to tenant
+namespaces as above. No Issuer and no CA key is placed in a tenant namespace.
+
+The client certificate stays **shared by all agents**, as the contract in
+`split_plane.go` pins it: it keeps anything that is not an ingress-nginx
+agent off the endpoint, and identity is the token (4.4). Holding it gives
+any tenant access to the control plane's gRPC surface before
+authentication; 1.3 and 4.8 cover that.
 
 The agent and the control plane both reload their TLS files per connection.
 The kubelet refreshes Secret volumes within about a minute, and the agent
 reconnects when its client certificate files change.
+
+**Control plane RBAC.** The complete list is in 8.2.
 
 ### 4.6 Who decides reload versus dynamic update
 
@@ -1523,8 +1598,30 @@ with a NOTES warning.
 `controller.maxmindLicenseKey` goes to the agent (6.4).
 
 `serviceAccount.automountServiceAccountToken` is ignored for data plane pods
-in split mode: the chart forces `false`. The ClusterRole binds to the control
-plane's ServiceAccount; the data plane's ServiceAccount gets no Role.
+in split mode: the chart forces `false`. The data plane's ServiceAccount gets
+no Role (8.5 says which ServiceAccount keeps today's bindings).
+
+**Control plane RBAC, complete.** Everything beyond today's ClusterRole and
+Role is marked new. The only writes are status, Events, the Lease and a
+fixed set of named Secrets, which is what "read-mostly" means here.
+
+| Resource | Verbs | Where | Why |
+| --- | --- | --- | --- |
+| configmaps, endpoints, nodes, pods, secrets, namespaces | list, watch | cluster (or the scopes' namespaces) | informers, as today |
+| services, ingresses, ingressclasses, endpointslices | get, list, watch | cluster | informers, as today |
+| ingresses/status | update | cluster | status, as today |
+| events (core and `events.k8s.io`) | create, patch | cluster | Events, as today, now also on data plane pods |
+| nodes | get | cluster | as today; also the zone of a data plane pod (3.6) |
+| pods | get | cluster, or the data plane namespaces | **new:** bound pod check (4.4); `list` for status addresses (3.9) is already granted |
+| tokenreviews (`authentication.k8s.io`) | create | cluster | **new:** agent authentication (4.4) |
+| leases (`coordination.k8s.io`) | get, create, update | control plane namespace | leader election, as today |
+| secrets `ingress-nginx-control-plane-pki`, `-control-plane-tls`, `-fake-certificates` | get, watch, update, patch (`resourceNames`) | control plane namespace | **new:** renewal, rotation, per-entry fake certificates (3.7, 4.5) |
+| secrets `ingress-nginx-agent-tls` | get, watch, update, patch (`resourceNames`) | each data plane namespace (Role from the data plane chart) | **new:** client Secret distribution (4.5) |
+
+No `create` on Secrets at run time and no write to any Secret it did not get
+by name. The bootstrap Job has its own short-lived ServiceAccount with
+`secrets` `create`/`get` in the control plane and release namespaces, deleted
+with the hook, as the webhook's certgen Job has today.
 
 ### 8.3 Flags
 
@@ -1699,6 +1796,12 @@ The README in `testdata/golden/` is updated in the same PRs: transports,
 The interceptor gets a table test of the spec-2 cases:
 
 - no client certificate, or one from another CA: the handshake fails;
+- the server leaf presented as a client certificate: the handshake fails
+  (wrong CA, no `clientAuth`);
+- an agent connecting to a server that presents the agent client
+  certificate (a fake control plane holding a tenant's client key): the
+  agent refuses the handshake (wrong CA, no `serverAuth`), and sends neither
+  its token nor its `Hello`;
 - a valid certificate with, in the order the checks run (4.4):
   - a token for the wrong audience: `Unauthenticated`;
   - a token without bound pod claims: `Unauthenticated`;
@@ -1915,9 +2018,12 @@ claims are missing; this design refuses instead (4.4).
    cannot pass spec 1, and `legacy` already covers "no change" during
    migration.
 5. **Agent client certificate distribution without a provisioner.**
-   Recommendation: the control plane fills a chart-created Secret through a
-   `resourceNames`-scoped Role in each data plane namespace; cert-manager as
-   an option. No cluster-wide Secret write for the control plane.
+   Recommendation: a hook Job bootstraps the PKI (separate server and client
+   CAs, EKU-restricted leaves); the control plane leader fills a
+   chart-created, `data`-less Secret through a `resourceNames`-scoped Role in
+   each data plane namespace and refills it when it is replaced;
+   cert-manager as an option. No Secret `create` for the control plane at
+   run time.
 6. **Version skew.** Recommendation: the control plane may be one minor
    release newer than the agents. Upgrade the control plane first, and gate
    template changes that need new Lua or modules on `agent_version`.
