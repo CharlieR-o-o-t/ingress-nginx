@@ -131,6 +131,11 @@ The attacker must not get:
   handles that, and the chart ships one (section 8).
 - **Denial of service against the control plane by a registered agent.**
   Rate limits are listed in section 4.8 but are not a security boundary.
+- **Bugs in the control plane's pre-authentication surface.** Every tenant
+  holds the shared agent client certificate (4.5), so every tenant can reach
+  the control plane's TLS and gRPC stack before its token is checked. The
+  design keeps that surface small (7.5) but treats it as reachable by
+  tenants, not as closed by mTLS.
 - **Node-level escapes.**
 
 ## 2. Goals and non-goals
@@ -1113,6 +1118,9 @@ These are per stream, with defaults:
 - **Validation.** One request at a time per validator.
 - **Re-authentication.** TokenReviews for an identity are rate-limited to 10
   per second.
+- **Unauthenticated streams.** At most 20 per source address at a time, and
+  authentication must finish within 5 s; nothing but the metadata is read
+  before it does.
 
 ## 5. Data plane agent
 
@@ -1460,7 +1468,7 @@ about **re-enabling** `nginx -t` somewhere safe, not about moving it.
 | API token next to it | none | none | n/a |
 | Secret material next to it | none (placeholders, 7.4) | that tenant's live material | n/a |
 | Live traffic next to it | none | yes: same network namespace, so the live Lua endpoints are reachable | n/a |
-| Blast radius of an `nginx -t` exploit | one validator pod: later candidates it validates (rendered configs, no Secrets) | **the target tenant's live data plane**. With a direct AdmissionReview the attacker chooses the target, so any tenant | n/a |
+| Blast radius of an `nginx -t` exploit | the one request in one validator pod (rendered config with placeholders, no Secrets); the process is killed before the next request (7.4) | **the target tenant's live data plane**. With a direct AdmissionReview the attacker chooses the target, so any tenant | n/a |
 | Catches `[emerg]` errors | yes | yes | no |
 | Extra pods | 1-2 per pool | none | none |
 | Down → | fallback (7.5) | admission depends on the tenant's data plane | always available |
@@ -1479,11 +1487,30 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
 - **Connection.** It connects to the control plane like an agent. The
   registry lists its ServiceAccount in a validator pool, and a validator
   identity never receives snapshots.
+- **Which facts the candidate is rendered with.** `nginx.conf` depends on the
+  host facts of 3.6, and the replica that handles the webhook may hold no
+  stream of the target IngressController, so it may not know the target's
+  facts. The candidate is therefore rendered with **the facts of the
+  validator it is sent to** (reported in that validator's `Hello`), so the
+  configuration is one the validator can test. Facts change numbers (worker
+  count, `worker_rlimit_nofile`, `backlog`), the resolver list, the listen
+  address families and GeoIP presence; none of them changes what an
+  annotation or snippet can break, with two exceptions:
+  - **chroot** changes paths, so a validator pool has a `chroot` field in
+    the registry, a validator whose `Hello` disagrees is refused into it,
+    and an entry whose data plane uses the chroot image names a chroot pool;
+  - **GeoIP**: if the validator has no databases, GeoIP directives are not
+    rendered and not tested.
+
+  What this can miss (GeoIP directives, anything that depends on the
+  target's exact facts) is caught by the target agent's own `nginx -t`,
+  which keeps the old configuration and reports the error (4.6). That is
+  safe, but the user learns it from an Event instead of an admission error.
 - **Webhook flow.**
-  1. `CheckIngress` renders as today (`nginx.conf`, `cfg.json`, files) into a
-     throwaway file sink.
-  2. It sends a `ValidateRequest` to one connected validator of the
-     IngressController's pool.
+  1. `CheckIngress` picks a connected validator of the IngressController's
+     pool and renders as today (`nginx.conf`, `cfg.json`, files) with that
+     validator's facts into a throwaway file sink.
+  2. It sends the `ValidateRequest` to that validator.
   3. It waits for `ValidateResult` within the webhook budget (default 8 s,
      below the 10 s webhook timeout).
   4. A failing result rejects the Ingress with the `nginx -t` output, which
@@ -1513,11 +1540,42 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   wipes the managed roots. Concurrency comes from replicas (HPA on the
   control plane's validator queue metric). This needs no extra privileges,
   unlike a mount namespace per request.
-- **Isolation between tenants.** A compromised validator in a shared pool can
-  read later candidates' rendered `nginx.conf` of other tenants. That holds no
-  Secrets, but snippets sometimes hold credentials (for example a hard-coded
-  `proxy_set_header Authorization`). The registry therefore lets each
-  IngressController name its own validator pool, which can run in the
+- **Lifetime after a hostile candidate.** Wiping files does not remove a
+  compromised process, so every validation ends with a clean-up, and the
+  validator is built so that a compromised `nginx -t` cannot outlive its
+  request or change later answers:
+  - the agent runs `nginx -t` as a child in its own process group and, after
+    it returns or times out, kills every process in the container other
+    than itself and PID 1 (same uid, so no privilege is needed), then checks
+    `/proc` that none is left;
+  - the agent marks itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`), so a
+    process of the same uid cannot `ptrace` it or write
+    `/proc/<agent>/mem`, and cannot change the agent's answers or read its
+    client key from memory;
+  - the root filesystem is read-only (`readOnlyRootFilesystem: true`); the
+    only writable paths are the managed roots and `/tmp`, which are wiped
+    after each request, so nothing planted there survives into the next
+    request;
+  - a NetworkPolicy allows the validator egress only to the control plane
+    Service and DNS, so a candidate cannot send what it reads anywhere else;
+  - if a request times out or any process survives the kill, the agent
+    reports the failure and exits; the container restarts, and the control
+    plane routes nothing to that validator until it reconnects.
+
+  What this bounds: a compromised `nginx -t` sees one request (its own
+  candidate, with placeholders), and is gone before the next request is
+  accepted. It does decide its own result: it can make its own candidate
+  pass admission. That candidate then reaches the target's agent, whose own
+  `nginx -t` and reload run it in the target's data plane, the tenant whose
+  Ingress it is. That is today's reload-path risk, limited to one
+  IngressController by the split, and not something the validator can
+  remove. A kernel-level escape is out of scope (1.3).
+- **Isolation between tenants.** With the clean-up above, a compromised
+  `nginx -t` in a shared pool does not see later candidates of other
+  tenants. The clean-up is the only thing that guarantees that, and
+  rendered configurations can hold credentials in snippets (for example a
+  hard-coded `proxy_set_header Authorization`), so the registry also lets
+  each IngressController name its own validator pool, which can run in the
   tenant's namespace. The default is open question 2.
 
 ### 7.5 Fallback and failure policy
@@ -1530,10 +1588,34 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   default is open question 3.
 - `--disable-full-test` keeps its meaning: only the candidate is rendered and
   tested.
-- **Webhook exposure.** The chart's NetworkPolicy for the control plane
-  allows ingress to the webhook port only from the API server's CIDR when the
-  value is set. The agent port is open to every namespace, because the mTLS
-  client certificate is required there.
+- **Webhook exposure.** With `nginx -t` back, a direct AdmissionReview to
+  the webhook port (the IngressNightmare path) reaches a validator. The
+  chart cannot know where the API server's requests come from (managed
+  control planes, konnectivity agents and node addresses differ), so it
+  cannot ship a correct restrictive NetworkPolicy by default, and nothing
+  in-band authenticates the API server to a webhook unless the cluster is
+  configured for it. The design therefore does not rely on the network for
+  this: a direct AdmissionReview gets at most one `nginx -t` in a validator
+  pod with no token, no Secrets, no live traffic, no egress beyond the
+  control plane, killed after the request (7.4). Two optional, stronger
+  layers:
+  - `controlPlane.admissionWebhooks.allowedSourceCIDRs`: the chart then
+    renders a NetworkPolicy that admits the webhook port only from those
+    CIDRs;
+  - `--admission-client-ca-file`: the webhook requires a client certificate
+    from the API server, for clusters whose admission configuration
+    provides one (self-managed control planes).
+
+  Whether `nginx -t` should run by default when neither is set is open
+  question 9.
+- **Agent port exposure.** The chart's NetworkPolicy admits the agent port
+  from every namespace, because data plane namespaces are not known to the
+  control plane's release in advance. The pre-authentication surface (TLS
+  handshake, gRPC framing, the TokenReview call) is therefore reachable by
+  every holder of the shared client certificate, that is, every tenant.
+  The control plane reads nothing from a stream but its metadata until
+  authentication succeeds, gives authentication 5 s, and rate-limits
+  unauthenticated streams per source address (4.8).
 
 ### 7.6 How this satisfies spec 3 and pins where validation ran
 
