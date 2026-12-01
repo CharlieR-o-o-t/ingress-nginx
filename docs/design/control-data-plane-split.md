@@ -1167,7 +1167,25 @@ the new one, and the apply status metric shows the split. `nginx -t` is
 deterministic for one image and one set of facts, so a partial failure points
 at differing images or facts, and the Event says so.
 
-Agent-side files are managed files: after a successful apply the agent removes
+**Two apply profiles.** The agent library is used by the legacy binary from
+PR 4 on (8.1), and some of the split behaviour above is not today's. The
+library therefore has two profiles, chosen by the mode, never by the agent:
+
+| | `legacy` profile (in-process, legacy mode) | `split` profile (data plane agent) |
+| --- | --- | --- |
+| Rendered state advances | on the in-process agent's successful apply, exactly where `runningConfig = pcfg` is today (`controller.go` ~:279); there is one agent | at render time (above) |
+| Retry of a failed apply | none in the agent; the apply error returns synchronously, `runningConfig` stays, and the next sync retries, as today | the agent's own timer (1 s to 30 s), as above |
+| `NGINX_TEST_FAILED` | re-tested on every later sync, as today | re-tested on the next snapshot |
+| Stale-file sweep | off: files stay until the pod restarts, as today | on (below) |
+| Persisted state in `/tmp/nginx/applied/` and restore on start | off | on (3.9) |
+| Checksum line and `reload_key` | today's line | deterministic (above) |
+
+So legacy output does not change in PR 4: the same steps produce the same
+calls in the same order. The split profile's differences are documented
+changes of split mode, listed in its release notes, and tested in PR 4 with
+a fake clock (9.1).
+
+Agent-side files are managed files: in the `split` profile, after a successful apply the agent removes
 files under its managed roots that the snapshot no longer lists. Today stale
 PEM and auth files stay on disk until the pod restarts. This is a deliberate
 change: no golden records deletions, and it removes old Secret material
@@ -1858,7 +1876,7 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
 
 | Mode | What runs | Purpose |
 | --- | --- | --- |
-| `legacy` (default until PR 11) | today's single process. After PR 4 it is the control plane and the agent in one process, wired by the in-process transport | no behaviour change; it is how the refactor is proven |
+| `legacy` (default until PR 11) | today's single process. After PR 4 it is the control plane and the agent library in one process, wired by the in-process transport, with the agent's `legacy` profile (4.6) | no behaviour change, proven by the shared goldens; it is how the refactor is proven |
 | `split` | control plane pods + data plane pods + validator pods | target |
 
 No transitional two-container mode, with the control plane and the agent in
@@ -2175,11 +2193,8 @@ fixtures and the same `golden/` directories:
      file);
    - an Ingress change that needs a reload;
    - a failing `nginx -t` (stub exits 1; `calls.txt` shows no reload, and
-     the next step re-tests: today because `runningConfig` is not advanced,
-     after the split because the next snapshot still carries the failing
-     part, 4.6);
-   - a failing Lua POST (retries; a later step shows the body posted again:
-     today by the next sync, after the split by the agent's retry);
+     a resync step re-tests because `runningConfig` is not advanced);
+   - a failing Lua POST (retries; a resync step shows the body posted again);
    - `--enable-ssl-passthrough` (passthrough backends recorded);
    - `ssl-session-ticket-key` and `ssl-dh-param`.
 
@@ -2195,6 +2210,22 @@ fixtures and the same `golden/` directories:
      POSTs to the recorder (PR 4);
    - `grpc`: the same over `bufconn` with real mTLS (test CA), the
      interceptor, and a fake TokenReview returning bound pod claims (PR 6).
+
+   `local` and `inproc` (with the `legacy` profile) share every golden file,
+   including the two failure fixtures above. `grpc` uses the `split` profile
+   and shares every file except the steps of those two fixtures that follow
+   the failure: there the record is made with a fake clock that fires the
+   agent's retry timer once (failing POST: the body posted again without a
+   resync; failing `nginx -t`: a resync without a change sends nothing, and
+   the next change re-tests). These `split-` step files are the only records
+   that differ between transports, and the README lists them. The `inproc`
+   transport also runs the `split` profile in a unit test, so PR 4 covers the
+   retry timer, the sweep and the restore before gRPC exists.
+
+   `local` is not shipped after PR 4: the legacy binary uses `inproc`.
+   It stays as a test-only reference implementation, so a golden diff can be
+   attributed to the model or to the agent, and is removed with legacy mode
+   in PR 12.
 
    Because the agent uses the same temp file pattern and paths, the existing
    normalisations apply unchanged. The `nginx -t` content equals the written
@@ -2386,7 +2417,7 @@ green. The default stays `legacy` until PR 11.
 | 1 | goldens: close the gaps | fixtures and steps from 9.1 item 1; admission golden; README | goldens recorded on today's code |
 | 2 | file sink | `FileSink` interface; replace direct writes in `ssl`, `auth`, `store`, `nginx.go` (6.3); local implementation | goldens unchanged |
 | 3 | `DataPlane` interface | split `NGINXController` into model/render (`syncIngress` builds a `Snapshot` value) and `DataPlane.Apply` (local implementation holding `testTemplate`, the reload, `configureDynamically` IO, the stream send); host facts and the zone behind an interface, rendered state as maps keyed by render key with the render-on-new-key path, the GeoIP check moved from `store.setConfig` into rendering (3.6); the deterministic checksum line and `reload_key` as a render option, **off** in legacy mode | goldens unchanged (`local`); the two checksum tests of 4.6 with the option on |
-| 4 | agent library + in-process transport | `pkg/apis/dataplane/v1` proto, `internal/dataplane/agent` (apply algorithm 4.6 with start order, retries and persisted state, managed roots, metrics computation); legacy binary wired through it | goldens for `local` and `inproc`; snapshot assertions with the checksum option on and the goldens' static fake certificate injected into both instances |
+| 4 | agent library + in-process transport | `pkg/apis/dataplane/v1` proto, `internal/dataplane/agent` (apply algorithm 4.6 with start order, the `legacy` and `split` profiles, retries and persisted state, managed roots, metrics computation); legacy binary wired through it with the `legacy` profile | goldens for `local` and `inproc` identical; `split` profile with a fake clock; snapshot assertions with the checksum option on and the goldens' static fake certificate injected into both instances |
 | 5 | move data-path code | SSL passthrough listener, socket/process/status collectors, healthz, chroot logger, GeoIP download, `/proc`-based worker wait → agent package; legacy binary still one process | goldens; e2e unchanged |
 | 6 | gRPC transport + identity | server (mTLS, TokenReview, bound claims, implicit registry entry, token expiry, blob service), client; the `certs` subcommand with the profile of 4.5; per-entry fake certificates from a Secret (3.7), split mode only; `cmd/dataplane` becomes the agent binary | goldens `grpc`; interceptor and certificate table tests (9.2) |
 | 7 | images | distroless control plane image; data plane image with the agent; chroot variant | image build CI; e2e still legacy |
@@ -2396,10 +2427,11 @@ green. The default stays `legacy` until PR 11.
 | 11 | default flip | `split` default in the chart; e2e split column blocking; docs | full e2e |
 | 12 | remove legacy mode (next major) | delete the in-process wiring from `cmd/nginx`; legacy flags removed | — |
 
-PRs 2 and 5 are pure refactors under `legacy`. PRs 3 and 4 add split-only
-code paths that are off in legacy mode (the checksum option, the agent
-library behind the in-process transport), so legacy output and legacy RBAC
-do not change: in particular the persisted fake certificate and its Secret
+PRs 2 and 5 are pure refactors under `legacy`. PR 3 adds split-only code
+paths that are off in legacy mode (the checksum option). PR 4 runs the legacy
+binary through the agent library, but with the `legacy` profile, which keeps
+today's retry, re-test and file behaviour (4.6). So legacy output and legacy
+RBAC do not change: in particular the persisted fake certificate and its Secret
 write permission arrive with the control plane (PRs 6 and 8) and are never
 granted to a pod that runs NGINX. The riskiest PR (10) comes only after a
 single IngressController works end to end.
