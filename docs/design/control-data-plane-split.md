@@ -843,21 +843,42 @@ On a new stream the control plane:
    NGF's `validateToken` / `waitForBoundPodIdentity`
    (`interceptor.go` ~:142-330), with one difference: NGF falls back to "any
    running pod with this app label" when the claims are missing. This design
-   does not; it answers `Unauthenticated`. Bound pod claims are present on
-   every supported Kubernetes version (since 1.30, assumption to confirm
-   against the support matrix in PR 6).
-4. Requires the stream's peer address to equal the pod's `status.podIP`
-   (`--agent-require-pod-ip`, default on; off for networks that SNAT
-   pod-to-Service traffic), and allows one open stream per pod UID; a new
-   stream for the same pod closes the older one for an agent and is refused
-   for a validator. A token copied out of a pod is then useless from
-   anywhere else.
-5. Looks up (namespace, ServiceAccount) in the registry. With no entry it
+   does not; it answers `Unauthenticated`. The pod claims come with bound
+   service account tokens (`PodNameKey` / `PodUIDKey` in
+   `k8s.io/apiserver/pkg/authentication/serviceaccount/util.go`); the
+   `node-name` / `node-uid` claims are the newer ones and are not used. That
+   the pod claims are in every TokenReview result on each Kubernetes version
+   the chart supports (`kubeVersion: '>=1.21.0-0'`) is an assumption PR 6
+   confirms against the support matrix.
+4. Looks up (namespace, ServiceAccount) in the registry. With no entry it
    answers `PermissionDenied`. A validator identity must be listed in a
    validator pool and gets the validator role only.
-6. Binds the stream to that IngressController. The stream only ever carries
+5. Binds the stream to that IngressController. The stream only ever carries
    snapshots built from that IngressController's view. Section 6 says what
    that view may contain.
+
+**No network or stream-count binding.** Requiring the stream's peer address
+to equal the pod's IP, or allowing one open stream per pod UID, would aim at
+making a token copied out of a pod useless elsewhere. Neither is used:
+
+- they carry no security argument here. A token copied out of a data plane
+  pod yields that pod's own snapshot, which the copier already holds (1.2).
+  A validator's token cannot be copied by the process that runs a candidate,
+  because it runs under another uid and cannot open it (7.4);
+- the peer address is not reliable: it is the node IP for every process on
+  the node with `hostNetwork`, it is the CNI's host or tunnel address (not
+  the node's `InternalIP`) for host-to-Service traffic on common CNIs,
+  dual-stack needs `status.podIPs`, and SNAT breaks it entirely;
+- a per-pod stream limit is either per replica, which does not bound
+  anything, or needs state shared between replicas, which this design
+  avoids;
+- the spec-2 test client (9.3) runs in the e2e runner with tokens bound to
+  pods; with a peer-address rule its own-token case would fail, and with
+  "one stream per pod" it would cut the real agent's stream.
+
+What remains is per stream: the token's `exp`, the bound pod's existence
+(re-validated on a timer, below), and the rate limits of 4.8. A validator
+stream carries at most one request at a time (7.4).
 
 Tokens expire (one hour by default) while streams live longer. The control
 plane reads `exp` from the reviewed token and closes the stream with
@@ -1862,7 +1883,6 @@ New on the control plane:
 - `--fake-certificate-secret`;
 - `--admission-validation=best-effort|required|disabled`;
 - `--admission-client-ca-file` (optional, 7.5);
-- `--agent-require-pod-ip` (default `true`, 4.4);
 - `--template-env`.
 
 Agent:
@@ -2093,8 +2113,7 @@ The interceptor gets a table test of the spec-2 cases:
   - a token for the wrong audience: `Unauthenticated`;
   - a token without bound pod claims: `Unauthenticated`;
   - a pod UID or ServiceAccount mismatch: `Unauthenticated`;
-  - a peer address other than the pod's IP: `Unauthenticated`;
-  - a second validator stream for the same pod UID: refused;
+  - a token bound to a pod that has been deleted: `Unauthenticated`;
   - a pod-bound token of a ServiceAccount with no registry entry:
     `PermissionDenied`, no snapshot;
   - its own pod-bound token: exactly its own snapshot.
@@ -2118,7 +2137,10 @@ Framework changes:
 - the control plane log dump (removed in PR #2 until the pods differ) comes
   back;
 - spec 2 gets a small test client in `test/e2e/framework` that speaks the
-  agent protocol with the shared client certificate. The spec already mints
+  agent protocol with the shared client certificate. It runs in the e2e
+  runner, not in a pod; 4.4 does not bind a stream to the pod's address, so
+  every refusal it sees comes from the token checks or the registry, and it
+  does not disturb the real agent's stream. The spec already mints
   its tokens with `CreateToken`, but without `BoundObjectRef`, so they carry
   no pod claims and 4.4 refuses all of them. PR 8 changes the spec: the own
   token is bound to the nginx pod (`BoundObjectRef` kind Pod); the other
