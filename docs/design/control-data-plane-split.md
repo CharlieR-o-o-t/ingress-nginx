@@ -92,8 +92,8 @@ ones Ingresses reference.
 
 ### 1.2 What the attacker must not get after the split
 
-With code execution anywhere in a data plane pod (NGINX, Lua, the agent, the
-validator) the attacker gets at most:
+With code execution anywhere in a data plane pod (NGINX, Lua, the agent) the
+attacker gets at most:
 
 - the configuration of **that pod's IngressController**: its `nginx.conf`,
   the Secret material its own Ingresses reference (TLS keys, CA, CRL, auth
@@ -105,6 +105,16 @@ validator) the attacker gets at most:
   Kubernetes API server refuses it. Presenting it to the control plane yields
   the same configuration the attacker already holds;
 - the pod's own network identity (unchanged; NetworkPolicy is the tool there).
+
+With code execution in a validator's `nginx -t` (7.4) the attacker gets at
+most the one candidate it was sent: for a caller the webhook cannot
+authenticate, a rendering of the candidate alone in which every object it
+references is a placeholder, so nothing but what the caller sent; for an
+authenticated API server request, the rendering of the IngressController
+whose scope holds the candidate's namespace, which the Ingress author could
+already run in that IngressController's data plane (7.4, "What the
+validator receives"). It gets neither the validator's token nor its client
+key.
 
 The attacker must not get:
 
@@ -1516,7 +1526,7 @@ about **re-enabling** `nginx -t` somewhere safe, not about moving it.
 | API token next to it | none | none | n/a |
 | Secret material next to it | none (placeholders, 7.4) | that tenant's live material | n/a |
 | Live traffic next to it | none | yes: same network namespace, so the live Lua endpoints are reachable | n/a |
-| Blast radius of an `nginx -t` exploit | the one request in one validator pod (rendered config with placeholders, no Secrets) and the validator's own credentials, which only work from that pod; the process is killed before the next request (7.4) | **the target tenant's live data plane**. With a direct AdmissionReview the attacker chooses the target, so any tenant | n/a |
+| Blast radius of an `nginx -t` exploit | the one request in one validator pod: for an unauthenticated caller only the caller's own candidate with every reference as a placeholder; for the API server the configuration of the IngressController whose scope holds the candidate, which the author can already reach through that data plane's reload; no Secrets, no token, no client key; killed before the next request (7.4) | **the target tenant's live data plane**. With a direct AdmissionReview the attacker chooses the target, so any tenant | n/a |
 | Catches `[emerg]` errors | yes | yes | no |
 | Extra pods | 1-2 per pool | none | none |
 | Down → | fallback (7.5) | admission depends on the tenant's data plane | always available |
@@ -1555,9 +1565,66 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   target's exact facts) is caught by the target agent's own `nginx -t`,
   which keeps the old configuration and reports the error (4.6). That is
   safe, but the user learns it from an Event instead of an admission error.
+- **What the validator receives.** The sender of an AdmissionReview picks
+  the class and the namespace of the candidate, and the `nginx -t` output
+  goes back to it. Placeholders (below) cover only Secret files; everything
+  rendered inline (hosts, paths, snippets, `auth-url`s, allowlists, the data
+  of header and FastCGI ConfigMaps) would reach the validator and, through a
+  compromised `nginx -t`, the sender. So before rendering, the webhook
+  decides two things:
+  1. **Scope.** It finds the entry for the candidate's class (8.4) and
+     requires the candidate's namespace to be inside that entry's `scope`:
+     listed in `scope.namespaces`, or an existing Namespace in the informer
+     cache whose labels match `scope.namespaceSelector`. Outside the scope it
+     accepts without checks and with an admission warning, as today's
+     `CheckIngress` does for a namespace other than `--watch-namespace`
+     (`controller.go` ~:356): that IngressController would not serve the
+     Ingress anyway. This closes the path through the API server (tenant A
+     creating an Ingress with tenant B's class in A's namespace). It does not
+     close a direct AdmissionReview, whose namespace is forged as easily as
+     its class.
+  2. **Caller.** The control plane itself checks who sent the request, on
+     the webhook's TLS connection: a client certificate signed by
+     `--admission-client-ca-file`, or a source address inside
+     `--admission-trusted-source-cidrs`. A chart NetworkPolicy alone is not
+     evidence, because not every CNI enforces it.
+     - **Trusted caller** (the API server, proven as above): the full
+       rendering, as today's `CheckIngress` (every Ingress of the entry plus
+       the candidate, or only the candidate with `--disable-full-test`), with
+       Secret files replaced by placeholders. The candidate's namespace is
+       real and in scope, so the author can already run code in that
+       IngressController's data plane through the reload path (end of this
+       section); the validator sees nothing that author could not reach.
+     - **Any other caller** (the default, because the chart cannot know where
+       the API server's requests come from, 7.5): an **isolated rendering**.
+       Only the candidate is rendered, against the built-in defaults of the
+       controller ConfigMap (`config.NewDefault()`), not the entry's
+       ConfigMap, so no `*-snippet`, `global-auth-*`, header map or allowlist
+       of the entry is included. Every object the candidate references
+       (Secrets, header and FastCGI ConfigMaps, `auth-proxy-set-headers`,
+       Services, the default certificate and default backend) resolves to a
+       placeholder **without a lookup**, so the result also does not reveal
+       whether an object exists. The entry's parser settings
+       (`allow-snippet-annotations`, `annotations-risk-level`, the word
+       blocklist) still apply, because they run in the control plane and are
+       not sent. The validator then holds only what the caller sent.
+  3. `ValidateResult.nginx_output` is returned to the caller, capped at
+     4 KiB. With the two rules above it can only contain what the caller sent,
+     the built-in defaults and placeholders, or, for a trusted caller,
+     configuration of an IngressController the author is served by.
+
+  **Cost of the isolated rendering.** An error that appears only in
+  combination with the entry's ConfigMap (an `http-snippet` that conflicts
+  with the candidate's snippet, for example) passes admission and is caught
+  by the target agent's own `nginx -t`, which keeps the old configuration and
+  reports it (4.6), as for facts above. The candidate's own errors, which is
+  what spec 3 checks (an invalid `configuration-snippet`), are still
+  rejected with `[emerg]`. Installs that configure a trusted caller get
+  today's full test.
 - **Webhook flow.**
-  1. `CheckIngress` picks a connected validator of the IngressController's
-     pool and renders as today (`nginx.conf`, `cfg.json`, files) with that
+  1. `CheckIngress` finds the entry and applies the scope and caller rules
+     above, picks a connected validator of the entry's pool and renders
+     (full or isolated: `nginx.conf`, `cfg.json`, files) with that
      validator's facts into a throwaway file sink.
   2. It sends the `ValidateRequest` to that validator.
   3. It waits for `ValidateResult` within the webhook budget (default 8 s,
@@ -1660,13 +1727,16 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   Ingress it is. That is today's reload-path risk, limited to one
   IngressController by the split, and not something the validator can
   remove. A kernel-level escape is out of scope (1.3).
-- **Isolation between tenants.** With the clean-up above, a compromised
-  `nginx -t` in a shared pool does not see later candidates of other
-  tenants. The clean-up is the only thing that guarantees that, and
-  rendered configurations can hold credentials in snippets (for example a
-  hard-coded `proxy_set_header Authorization`), so the registry also lets
-  each IngressController name its own validator pool, which can run in the
-  tenant's namespace. The default is open question 2.
+- **Isolation between tenants.** A compromised `nginx -t` in a shared pool
+  sees only its own request (the rules of "What the validator receives"),
+  cannot take the validator's credentials and does not outlive the request
+  (two uids and the clean-up above), so it does not see later candidates of
+  other tenants. Rendered configurations of trusted requests can still hold
+  credentials in snippets (for example a hard-coded
+  `proxy_set_header Authorization`), and the uid separation is the barrier
+  for them, so the registry also lets each IngressController name its own
+  validator pool, as defense in depth against a kernel-level escape. The
+  default is open question 2.
 
 ### 7.5 Fallback and failure policy
 
@@ -1685,19 +1755,23 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   cannot ship a correct restrictive NetworkPolicy by default, and nothing
   in-band authenticates the API server to a webhook unless the cluster is
   configured for it. The design therefore does not rely on the network for
-  this: a direct AdmissionReview gets at most one `nginx -t` in a validator
-  pod with no token, no Secrets, no live traffic, no egress beyond the
-  control plane, killed after the request (7.4). Two optional, stronger
-  layers:
-  - `controlPlane.admissionWebhooks.allowedSourceCIDRs`: the chart then
-    renders a NetworkPolicy that admits the webhook port only from those
-    CIDRs;
-  - `--admission-client-ca-file`: the webhook requires a client certificate
-    from the API server, for clusters whose admission configuration
-    provides one (self-managed control planes).
+  this: a caller the control plane cannot authenticate gets the isolated
+  rendering of 7.4, so a direct AdmissionReview gets at most one `nginx -t`
+  of its own candidate, with every reference a placeholder, in a validator
+  pod with no readable token, no Secrets, no live traffic, no egress beyond
+  the control plane, killed after the request. Two optional settings mark
+  the API server as a trusted caller and give it today's full test:
+  - `controlPlane.admissionWebhooks.allowedSourceCIDRs`: sets
+    `--admission-trusted-source-cidrs`, checked by the control plane on the
+    connection's source address, and also renders a NetworkPolicy that
+    admits the webhook port only from those CIDRs where the CNI enforces it;
+  - `--admission-client-ca-file`: a request whose TLS client certificate
+    chains to this CA is trusted, for clusters whose admission
+    configuration provides one (self-managed control planes).
 
-  Whether `nginx -t` should run by default when neither is set is open
-  question 9.
+  Requests from other sources are still answered, with the isolated
+  rendering. Whether `nginx -t` should run by default when neither is set is
+  open question 9.
 - **Agent port exposure.** The chart's NetworkPolicy admits the agent port
   from every namespace, because data plane namespaces are not known to the
   control plane's release in advance. The pre-authentication surface (TLS
@@ -1714,6 +1788,13 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   container.
 - **The validating side has no API token.** The validator pod passes
   `assertNoKubernetesAPICredentials` like a data plane pod.
+- **`[emerg]` on a default install.** The spec's invalid
+  `configuration-snippet` belongs to the candidate itself, so the isolated
+  rendering of an untrusted request (7.4) still contains it and `nginx -t`
+  still rejects it. The split e2e column therefore needs no trusted-caller
+  setting for spec 3; a second run with
+  `--admission-trusted-source-cidrs` set to the kind node subnet covers the
+  full rendering.
 - **Where it ran.** Every validation is recorded with the validator identity
   the **control plane authenticated** (pod name and UID from the TokenReview),
   not one the validator reports about itself:
@@ -1882,7 +1963,9 @@ New on the control plane:
 - `--agent-tls-{ca,cert,key}-file`;
 - `--fake-certificate-secret`;
 - `--admission-validation=best-effort|required|disabled`;
-- `--admission-client-ca-file` (optional, 7.5);
+- `--admission-client-ca-file` and `--admission-trusted-source-cidrs`
+  (optional; requests that pass either get the full rendering, all others
+  the isolated one, 7.4, 7.5);
 - `--template-env`.
 
 Agent:
@@ -1929,7 +2012,10 @@ agent.
   happen: one class value maps to at most one entry (3.4).
 - The webhook (`CheckIngress`) first finds the entry for the candidate's
   class. If none matches, it accepts without checks, as today for a class the
-  controller does not own.
+  controller does not own. It then requires the candidate's namespace to be
+  inside that entry's `scope` (both `namespaces` and `namespaceSelector`) and
+  accepts without checks otherwise, as today's `--watch-namespace` check
+  does; only then does it render (7.4).
 
 ### 8.5 Upgrade path for an existing install
 
@@ -2053,7 +2139,9 @@ fixtures and the same `golden/` directories:
    - `ssl-session-ticket-key` and `ssl-dh-param`.
 
    The admission path gets its own golden: the render-only result and the
-   rendered `nginx.conf` for a candidate.
+   rendered `nginx.conf` for a candidate. PR 9 adds a second one for the
+   isolated rendering of the same candidate (7.4), which is new output and
+   has no legacy counterpart.
 2. **Parameterise the transport.** The test runs every fixture once per data
    plane implementation and compares against the **same** golden files:
    - `local`: today's code path behind the `DataPlane` interface (PR 3);
@@ -2117,6 +2205,14 @@ The interceptor gets a table test of the spec-2 cases:
   - a pod-bound token of a ServiceAccount with no registry entry:
     `PermissionDenied`, no snapshot;
   - its own pod-bound token: exactly its own snapshot.
+
+The webhook gets a table test of 7.4's input rules: a trusted request for a
+candidate outside the entry's scope (listed namespaces and selector) is
+accepted without rendering; an untrusted request with a forged namespace and
+class gets the isolated rendering, and the `ValidateRequest` contains no
+byte of the entry's ConfigMap data, of any other Ingress, or of any object
+the candidate references; a reference to a missing object and to an
+existing one produce the same request and response.
 
 A validator identity sending `ApplyResult` is refused. An agent identity
 sending `ValidateResult` is refused. Path traversal in a manifest
@@ -2250,7 +2346,7 @@ green. The default stays `legacy` until PR 11.
 | 6 | gRPC transport + identity | server (mTLS, TokenReview, bound claims, implicit registry entry, token expiry, blob service), client; the `certs` subcommand with the profile of 4.5; per-entry fake certificates from a Secret (3.7), split mode only; `cmd/dataplane` becomes the agent binary | goldens `grpc`; interceptor and certificate table tests (9.2) |
 | 7 | images | distroless control plane image; data plane image with the agent; chroot variant | image build CI; e2e still legacy |
 | 8 | chart + e2e framework, split mode (opt-in) | values from 8.2 (two-step switch, routing of `customTemplate` and `extra*`), bootstrap Job, RBAC of 8.2 bound only to the control plane, NetworkPolicies, agent TLS Secret + Role, `/livez`, shell-less `/wait-shutdown`, split static manifests; framework deploys split and moves the call sites of 9.4; specs 1 and 2 enabled for the split column only; deferred notes 1, 2, 5, 6 | e2e split column (non-blocking); legacy column unchanged |
-| 9 | admission | validator role, pool, placeholders, two-uid validator and clean-up (7.4), mandatory `/livez` probe, `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled for the split column only; notes 3, 4 | spec 3; admission golden |
+| 9 | admission | validator role, pool, placeholders, scope check and isolated rendering for untrusted callers (7.4), trusted-caller flags, two-uid validator and clean-up (7.4), mandatory `/livez` probe, `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled for the split column only; notes 3, 4 | spec 3; admission golden |
 | 10 | many IngressControllers | registry ConfigMap, shared informers + per-entry views (3.5), scoped getters (6.2), per-entry status/events, per-entry fake certificates; the "nothing of another IngressController" half of spec 2 | two-entry golden fixture; two-tenant e2e; memory check |
 | 11 | default flip | `split` default in the chart; e2e split column blocking; docs | full e2e |
 | 12 | remove legacy mode (next major) | delete the in-process wiring from `cmd/nginx`; legacy flags removed | — |
@@ -2352,11 +2448,14 @@ claims are missing; this design refuses instead (4.4).
    (`ingress-nginx-data-planes`) in v1. Revisit a cluster-scoped
    `IngressController` CRD only if tenants need to see status there.
 2. **Validator pool default for multi-tenant installs: shared, or one per
-   IngressController?** Recommendation: shared for the single install, and per
-   IngressController (in the tenant namespace, 1 replica) when the registry
-   has more than one entry. The clean-up of 7.4 keeps a hostile candidate
-   to its own request, but it is the only barrier between tenants in a
-   shared pool, and rendered configs can carry credentials in snippets.
+   IngressController?** Recommendation: one shared pool in the platform
+   namespace by default, with per-IngressController pools as an option.
+   A hostile candidate sees only its own request (isolated rendering for
+   untrusted callers, scope check for the API server), cannot read the
+   validator's credentials and is killed by a process it cannot stop (two
+   uids, 7.4). Per-entry pools remain for defense in depth against a
+   kernel-level escape; they cost one pod per entry and need `baseline` Pod
+   Security in each tenant namespace that hosts one.
 3. **Admission when no validator answers: render-only with a warning, or
    reject?** Recommendation: render-only with a warning and a metric
    (`--admission-validation=best-effort`), which is today's behaviour, with
@@ -2387,13 +2486,16 @@ claims are missing; this design refuses instead (4.4).
    restart depend on the control plane. A new pod still waits.
 9. **`nginx -t` in admission when the webhook port is not restricted.** The
    chart cannot restrict it correctly by default (7.5). Recommendation: run
-   `nginx -t` anyway (`best-effort`), because a direct AdmissionReview only
-   reaches a validator without token, Secrets, live traffic or egress, and
-   cleaned up after the request; NOTES recommend
-   `controlPlane.admissionWebhooks.allowedSourceCIDRs`. The stricter
-   alternative is `--admission-validation=disabled` unless that value or
-   `--admission-client-ca-file` is set, which keeps today's render-only
-   webhook on default installs and leaves spec 3 to opt-in installs.
+   `nginx -t` by default (`best-effort`), with the isolated rendering for
+   every caller the control plane cannot authenticate (7.4), so a direct
+   AdmissionReview tests only its own candidate with placeholders and leaks
+   nothing of any IngressController; NOTES recommend
+   `controlPlane.admissionWebhooks.allowedSourceCIDRs` (or
+   `--admission-client-ca-file`) to get today's full test for the API
+   server. The stricter alternative is `--admission-validation=disabled`
+   unless one of them is set, which keeps today's render-only webhook on
+   default installs; it is not needed for confidentiality any more, only if
+   the owner wants no `nginx -t` at all on unauthenticated input.
 10. **`--annotations-prefix` and `--enable-annotation-validation` per
     IngressController?** Recommendation: control-plane-wide in v1 (3.5);
     they are parser globals, and entries that need a different prefix are
