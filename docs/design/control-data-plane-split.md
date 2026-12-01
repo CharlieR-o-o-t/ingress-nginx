@@ -1205,8 +1205,8 @@ existing ServiceMonitors, dashboards and alerts keep working:
 | --- | --- | --- |
 | Lua monitor socket (`nginx_ingress_controller_requests`, `..._request_duration_seconds`, ...) — `SocketCollector` (`socket.go` ~:103) | controller | agent (the socket is local to NGINX) |
 | `nginx_ingress_controller_nginx_process_*`, stub_status (`process.go`, `nginx_status.go`) | controller | agent |
-| `..._config_last_reload_successful`, `..._config_hash`, `..._success`/`..._errors` (reload counts) | controller | agent (it reloads) |
-| `..._ssl_expire_time_seconds`, `..._ssl_certificate_info` | controller | agent (computed from the servers body it applied) |
+| `..._config_last_reload_successful`, `..._config_last_reload_successful_timestamp_seconds`, `..._config_hash`, `..._success`/`..._errors` (reload counts) | controller | **agent only** (it reloads); the control plane keeps no reload counter |
+| `..._ssl_expire_time_seconds`, `..._ssl_certificate_info` | controller, `ssl_expire_time_seconds` from the **leader only** (`metric/main.go` ~:172-175) | agent, from the servers body it applied, on **every** data plane pod (see below) |
 | `..._admission_*` | controller | control plane |
 | `..._leader_election_status` | controller | control plane |
 | orphan ingress metrics | controller | control plane |
@@ -1215,6 +1215,23 @@ existing ServiceMonitors, dashboards and alerts keep working:
 The labels stay what they are today. `controller_class` comes from
 `Metadata.controller_class`; `controller_namespace` and `controller_pod` come
 from the agent's own pod (Downward API, as today).
+
+One owner for reload accounting: the agent counts reloads and failures and
+exports them; the control plane only exports the per-IngressController apply
+status (`ingress_nginx_control_plane_apply_status`). Kubernetes Events need
+the API, so the control plane emits them **on behalf of the agent**: a
+Normal `RELOAD` Event for every `ApplyResult` with `reloaded: true` and a
+Warning `RELOAD` Event for a failure, with the reporting data plane pod as
+the involved object (today the controller pod, which is the same pod).
+
+**Change in SSL expiry metrics.** Today `ssl_expire_time_seconds` is exported
+only by the leader, so with N replicas there is one series per certificate.
+After the split every data plane pod exports it, so there are N series per
+certificate, differing in `controller_pod`. Alerts that use `min` or `max`
+by `host` keep working; alerts or dashboards that use `count` or `sum` over
+the family change, and the release notes say so. The alternative, exporting
+it from the control plane leader, would move it out of the data plane
+ServiceMonitor and change its `controller_pod` label, which breaks more.
 
 `RemoveMetrics(ingresses, certificates)` and `SetHosts` are computed by the
 agent, from the difference between the applied and the new `Metadata`, and
@@ -1875,9 +1892,22 @@ The six notes deferred in PR #2:
 
 - **Today's suites run against `split` mode** in a new CI matrix column,
   first as non-blocking, then as blocking before the default flips in PR 11.
-  Specs that read controller logs or the reload count already use the
-  controller accessors (PR #2), and reload messages come from the control
-  plane with the pod named.
+  Specs that read controller logs already use the controller accessors
+  (PR #2), and reload log lines come from the control plane with the data
+  plane pod named. Call sites that read reloads or metrics from
+  `f.ControllerPod()` / `f.GetControllerPodIP()`, which becomes the control
+  plane pod, move to the data plane pod (a new `f.GetNginxPodIP()`) in PR 8:
+  - `framework.go` `WaitForReload` / `getReloadCount` (~:503-535): counts
+    Normal `RELOAD` Events on the pod, which are now emitted on the data
+    plane pod (5.5);
+  - `test/e2e/lua/dynamic_certificates.go` (~:76, ~:102, ~:158, ~:183,
+    ~:200, ~:215): `nginx_ingress_controller_success`;
+  - `test/e2e/metrics/metrics.go` (~:68, ~:90, ~:112, ~:136): request
+    metrics from the Lua socket;
+  - `test/e2e/gracefulshutdown/grace_period.go` (~:60).
+
+  In legacy mode both accessors return the same pod, so the change is a
+  no-op there.
 - **New specs:**
   - control plane down: the data plane keeps serving, the readiness of
     running pods holds, and a new data plane pod stays not Ready;
