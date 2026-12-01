@@ -1683,7 +1683,14 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
      the webhook's TLS connection: a client certificate signed by
      `--admission-client-ca-file`, or a source address inside
      `--admission-trusted-source-cidrs`. A chart NetworkPolicy alone is not
-     evidence, because not every CNI enforces it.
+     evidence, because not every CNI enforces it. A source address is
+     weaker than a certificate: every host-network process on a node in
+     those CIDRs is trusted too, including a `hostNetwork` data plane, which
+     could then forge a namespace and get another IngressController's full
+     rendering. The trusted CIDRs must therefore not cover nodes that run
+     host-network data planes or tenant workloads; where they would, only
+     `--admission-client-ca-file` marks a trusted caller, and the chart
+     refuses `allowedSourceCIDRs` together with `controller.hostNetwork`.
      - **Trusted caller** (the API server, proven as above): the full
        rendering, as today's `CheckIngress` (every Ingress of the entry plus
        the candidate, or only the candidate with `--disable-full-test`), with
