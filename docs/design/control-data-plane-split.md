@@ -279,7 +279,8 @@ Pod spec of the data plane:
 - a ServiceAccount without any Role or RoleBinding.
 
 **Validator pod**: the same image and pod spec as a data plane pod, with the
-agent started in `--role=validator`. It serves no traffic: no Service selects
+agent started in `--role=validator` and the hardening of 7.4 (read-only root
+filesystem, egress only to the control plane). It serves no traffic: no Service selects
 it for ports 80/443, and NGINX is only started as `nginx -t`.
 
 ### 3.4 Binding a data plane to its IngressController
@@ -586,9 +587,10 @@ DaemonSet work as today.
   exits the container exits and NGINX with it. What does happen is a
   **container restart inside the same pod** (agent crash, OOM kill, a failed
   liveness probe). The `emptyDir`s then still hold the files of the last
-  applied snapshot. The agent also keeps the last applied snapshot's
-  manifest and its three Lua bodies in the same `emptyDir`
-  (`/tmp/nginx/applied/`), next to the PEM files that already hold the same
+  applied snapshot, but step 0 of 4.6 overwrites `/etc/nginx/nginx.conf`
+  with the image's minimal file at every start. The agent therefore keeps
+  the last applied snapshot's manifest, its rendered `nginx.conf` and its
+  three Lua bodies in the same `emptyDir` (`/tmp/nginx/applied/`), next to the PEM files that already hold the same
   Secret material, so nothing new outlives the pod. On a container restart
   the agent starts NGINX as on a fresh pod (4.6 step 0), applies that
   persisted snapshot as its first apply (`nginx -t`, reload, the three POSTs),
@@ -740,9 +742,9 @@ message ValidateResult {
 
 PassthroughBackend, ListenPorts, GetBlobsRequest and BlobChunk are obvious
 from `ingress.SSLPassthroughBackend`, `ngx_config.ListenPorts` and NGF's
-`GetFileStream` (`file.go` ~:83). The control plane accepts only the
-`Validate*` messages from a validator and only the `Apply*` messages from an
-agent.
+`GetFileStream` (`file.go` ~:83). The control plane accepts `Hello` and
+`FactsUpdate` from both roles, `ValidateResult` only from a validator and
+`ApplyResult` only from an agent.
 
 ### 4.2 Full snapshot, content by hash
 
@@ -813,7 +815,7 @@ These are the same two credentials NGF uses, with the contract pinned in
    restart. This is NGF's `buildConfigForClient` (`grpc.go` ~:232, ~:247). The
    client certificate is **shared by all agents**: it keeps anything that is
    not an ingress-nginx agent off the endpoint, but identifies nobody. The
-   agent verifies the server certificate against the CA, with server name
+   agent verifies the server certificate against the server CA (4.5), with server name
    `ingress-nginx-control-plane.<cp-namespace>.svc`.
 2. **Projected ServiceAccount token.** The audience is exactly
    `ingress-nginx-control-plane.<cp-namespace>.svc` (`agentTokenAudience` in
@@ -838,10 +840,16 @@ On a new stream the control plane:
    does not; it answers `Unauthenticated`. Bound pod claims are present on
    every supported Kubernetes version (since 1.30, assumption to confirm
    against the support matrix in PR 6).
-4. Looks up (namespace, ServiceAccount) in the registry. With no entry it
+4. Requires the stream's peer address to equal the pod's `status.podIP`
+   (`--agent-require-pod-ip`, default on; off for networks that SNAT
+   pod-to-Service traffic), and allows one open stream per pod UID; a new
+   stream for the same pod closes the older one for an agent and is refused
+   for a validator. A token copied out of a pod is then useless from
+   anywhere else.
+5. Looks up (namespace, ServiceAccount) in the registry. With no entry it
    answers `PermissionDenied`. A validator identity must be listed in a
    validator pool and gets the validator role only.
-5. Binds the stream to that IngressController. The stream only ever carries
+6. Binds the stream to that IngressController. The stream only ever carries
    snapshots built from that IngressController's view. Section 6 says what
    that view may contain.
 
@@ -1086,13 +1094,18 @@ PEM and auth files stay on disk until the pod restarts. This is a deliberate
 change: no golden records deletions, and it removes old Secret material
 sooner.
 
-Managed roots (writes elsewhere are refused, as defense in depth):
+Managed roots (snapshot writes elsewhere are refused, as defense in depth):
 
 - `/etc/nginx/nginx.conf` and `/etc/nginx/lua/cfg.json`;
 - `/etc/ingress-controller/ssl`, `/etc/ingress-controller/auth` and
   `/etc/ingress-controller/telemetry`;
 - `/etc/ingress-controller/tickets.key`;
-- `$TMPDIR/nginx`.
+- `$TMPDIR/nginx/nginx-cfg*` (the `nginx -t` temp files).
+
+The stale-file sweep runs only over these paths. The rest of
+`$TMPDIR/nginx` holds runtime files that no snapshot lists and that the sweep
+leaves alone: `nginx.pid`, `agent.pid`, `prometheus-nginx.socket` and the
+persisted state in `applied/` (3.9).
 
 ### 4.7 Versioning and skew
 
@@ -1206,7 +1219,8 @@ The paths stay those of today, so `nginx.conf` does not change:
 /etc/ingress-controller/telemetry opentelemetry.toml (emptyDir)
 /etc/ingress-controller/geoip/    GeoIP databases (volume or download)
 /etc/ingress-controller/tickets.key
-/tmp/nginx/                       pid, nginx -t temp files, prometheus-nginx.socket
+/tmp/nginx/                       nginx.pid, agent.pid, nginx -t temp files, prometheus-nginx.socket
+/tmp/nginx/applied/               last applied manifest, nginx.conf and Lua bodies (3.9)
 /var/run/secrets/ingress-nginx/agent/token   projected token (read-only)
 /var/run/secrets/ingress-nginx/tls/          agent client cert + CA (read-only)
 ```
@@ -1475,7 +1489,7 @@ about **re-enabling** `nginx -t` somewhere safe, not about moving it.
 | API token next to it | none | none | n/a |
 | Secret material next to it | none (placeholders, 7.4) | that tenant's live material | n/a |
 | Live traffic next to it | none | yes: same network namespace, so the live Lua endpoints are reachable | n/a |
-| Blast radius of an `nginx -t` exploit | the one request in one validator pod (rendered config with placeholders, no Secrets); the process is killed before the next request (7.4) | **the target tenant's live data plane**. With a direct AdmissionReview the attacker chooses the target, so any tenant | n/a |
+| Blast radius of an `nginx -t` exploit | the one request in one validator pod (rendered config with placeholders, no Secrets) and the validator's own credentials, which only work from that pod; the process is killed before the next request (7.4) | **the target tenant's live data plane**. With a direct AdmissionReview the attacker chooses the target, so any tenant | n/a |
 | Catches `[emerg]` errors | yes | yes | no |
 | Extra pods | 1-2 per pool | none | none |
 | Down → | fallback (7.5) | admission depends on the tenant's data plane | always available |
@@ -1564,7 +1578,16 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
     after each request, so nothing planted there survives into the next
     request;
   - a NetworkPolicy allows the validator egress only to the control plane
-    Service and DNS, so a candidate cannot send what it reads anywhere else;
+    Service and DNS. That does not stop a slow leak through DNS queries,
+    which cluster DNS policy would have to address and this design does
+    not;
+  - the validator's token and client key are files the same uid can read,
+    so a candidate can copy them. What it can do with them is bounded on
+    the control plane side: one stream per pod UID (a second stream for the
+    same pod is refused while the first is open), and the stream's peer
+    address must equal the pod's `status.podIP` (4.4), so a copied token is
+    useless from anywhere else. Killing the agent ends the container,
+    because the agent is `dumb-init`'s only child;
   - if a request times out or any process survives the kill, the agent
     reports the failure and exits; the container restarts, and the control
     plane routes nothing to that validator until it reconnects.
@@ -1686,7 +1709,7 @@ Values keep their paths where the meaning is unchanged:
 - **`validator.*`** (new): `enabled`, replicas, HPA and resources.
 - **`dataPlane.controlPlaneAddress`** (new) points a tenant-only release at a
   control plane installed elsewhere. With it, the release renders only the
-  data plane, its ServiceAccount, the empty agent TLS Secret with its Role,
+  data plane, its ServiceAccount, the `data`-less agent TLS Secret with its Role,
   and the controller ConfigMap.
 
 Values that move to the control plane in split mode, with paths unchanged
@@ -1739,7 +1762,7 @@ decided for real installs:
 
 `serviceAccount.automountServiceAccountToken` is ignored for data plane pods
 in split mode: the chart forces `false`. The data plane's ServiceAccount gets
-no Role (8.5 says which ServiceAccount keeps today's bindings).
+no Role. The control plane has its own ServiceAccount (8.5).
 
 **Control plane RBAC, complete.** Everything beyond today's ClusterRole and
 Role is marked new. The only writes are status, Events, the Lease and a
@@ -1750,11 +1773,12 @@ fixed set of named Secrets, which is what "read-mostly" means here.
 | configmaps, endpoints, nodes, pods, secrets, namespaces | list, watch | cluster (or the scopes' namespaces) | informers, as today |
 | services, ingresses, ingressclasses, endpointslices | get, list, watch | cluster | informers, as today |
 | ingresses/status | update | cluster | status, as today |
-| events (core and `events.k8s.io`) | create, patch | cluster | Events, as today, now also on data plane pods |
+| events (core) | create, patch | cluster | Events, as today, now also on data plane pods |
 | nodes | get | cluster | as today; also the zone of a data plane pod (3.6) |
 | pods | get | cluster, or the data plane namespaces | **new:** bound pod check (4.4); `list` for status addresses (3.9) is already granted |
 | tokenreviews (`authentication.k8s.io`) | create | cluster | **new:** agent authentication (4.4) |
-| leases (`coordination.k8s.io`) | get, create, update | control plane namespace | leader election, as today |
+| leases (`coordination.k8s.io`) | list, watch (cluster); get, update on the election Lease, create (control plane namespace) | as listed | leader election, as today |
+| namespaces | get | cluster (`controller.scope` installs: the one namespace) | as today |
 | secrets `ingress-nginx-control-plane-pki`, `-control-plane-tls`, `-fake-certificates` | get, watch, update, patch (`resourceNames`) | control plane namespace | **new:** renewal, rotation, per-entry fake certificates (3.7, 4.5) |
 | secrets `ingress-nginx-agent-tls` | get, watch, update, patch (`resourceNames`) | each data plane namespace (Role from the data plane chart) | **new:** client Secret distribution (4.5) |
 
@@ -1799,6 +1823,7 @@ New on the control plane:
 - `--fake-certificate-secret`;
 - `--admission-validation=best-effort|required|disabled`;
 - `--admission-client-ca-file` (optional, 7.5);
+- `--agent-require-pod-ip` (default `true`, 4.4);
 - `--template-env`.
 
 Agent:
@@ -1857,10 +1882,13 @@ at control plane pods that may not be Ready, and with `failurePolicy: Fail`
 that blocks every Ingress write. The migration is therefore two steps, and
 no binding moves:
 
-- **The control plane takes over the existing ServiceAccount** (today's
-  `ingress-nginx`, with today's ClusterRole and Role bindings, extended by
-  the new rules of 8.2). The data plane gets a **new** ServiceAccount
-  (`<fullname>-data-plane`) with no RBAC.
+- **Bindings are only added, never moved.** The control plane gets its own
+  ServiceAccount (`<fullname>-control-plane`), bound to today's ClusterRole
+  and Role plus a new ClusterRole/Role with the new rules of 8.2. The data
+  plane gets a **new** ServiceAccount (`<fullname>-data-plane`) with no
+  RBAC. Today's ServiceAccount keeps today's bindings, and nothing more, for
+  as long as legacy pods may run on it. So the legacy pods, which run NGINX,
+  never hold `tokenreviews` or the named-Secret writes.
 - **One Lease.** The control plane uses the same `--election-id` in the same
   namespace as the legacy controller, so while both run there is exactly one
   leader among all of them and one status writer.
@@ -1884,14 +1912,17 @@ Steps:
 4. **Rollback** of step 3 rolls the data plane pods back into legacy pods
    with the original ServiceAccount, whose bindings never moved; the webhook
    returns to them. Rollback of step 2 removes the control plane.
+5. **Clean up** once the migration is final: `rbac.legacyServiceAccount=false`
+   deletes today's ServiceAccount and its bindings. PR 12 (removal of legacy
+   mode) makes that the only layout.
 
 A fresh install sets both values at once; nothing is migrated, and the data
 plane pods wait for the control plane.
 
-During step 2 the legacy pods, which run NGINX, hold the control plane's
-ServiceAccount and could read the new PKI Secrets (as they can read every
-Secret today). The release notes recommend one agent CA rotation after
-step 3 (`controlPlane.agentTLS.rotateOnce=true`, run by the bootstrap Job).
+During step 2 the legacy pods can still read the new PKI Secrets with
+today's `secrets` `list` (as they can read every Secret today), though not
+write them. The release notes recommend one agent CA rotation after step 3
+(`controlPlane.agentTLS.rotateOnce=true`, run by the bootstrap Job).
 
 **Static manifests.** `deploy/static/provider/*` are generated from the chart
 (`hack/generate-deploy-scripts.sh`). Each provider gains a `split/`
@@ -1907,17 +1938,25 @@ as above.
 
 **`hostNetwork` installs.** The data plane pod shares the node's network
 namespace, so the Lua ports on `127.0.0.1` are reachable from the node, as
-today. The agent resolves the control plane Service through
-`dnsPolicy: ClusterFirstWithHostNet`, which the chart already sets with
-`hostNetwork`. NetworkPolicy does not select host-network sources by
+today. The chart's `controller.dnsPolicy` defaults to `ClusterFirst`, which
+for a host-network pod means the node's resolver, and that cannot resolve the
+control plane Service. In split mode with `hostNetwork` the chart therefore
+requires one of: `controller.dnsPolicy: ClusterFirstWithHostNet` (which
+also changes the resolvers NGINX gets as a host fact, 3.6, so the release
+notes call it out), or `dataPlane.controlPlaneAddress` set to an address the
+node resolves or a fixed `controlPlane.service.clusterIP`. The agent always
+verifies the server certificate against the Service DNS name, whatever
+address it dials. NetworkPolicy does not select host-network sources by
 namespace, so with `controller.hostNetwork` the chart admits the agent port
 from any source (or from `controlPlane.networkPolicy.agentSourceCIDRs` when
 set); mTLS and the token still apply.
 
 The release notes must say:
 
-- the data plane runs under a new ServiceAccount without RBAC, so tooling
-  that uses the controller pod's token breaks;
+- the data plane runs under a new ServiceAccount without RBAC, and the
+  control plane under another new one, so tooling that uses the controller
+  pod's token breaks, and bindings users added to today's ServiceAccount
+  must be re-created for the one that needs them;
 - `kubectl exec` into the controller container still works, and `/dbg`
   keeps working there: it only calls the local Lua status endpoints
   (`cmd/dbg/main.go`, `nginx.NewGetStatusRequest`). The `kubectl
@@ -2015,6 +2054,8 @@ The interceptor gets a table test of the spec-2 cases:
   - a token for the wrong audience: `Unauthenticated`;
   - a token without bound pod claims: `Unauthenticated`;
   - a pod UID or ServiceAccount mismatch: `Unauthenticated`;
+  - a peer address other than the pod's IP: `Unauthenticated`;
+  - a second validator stream for the same pod UID: refused;
   - a pod-bound token of a ServiceAccount with no registry entry:
     `PermissionDenied`, no snapshot;
   - its own pod-bound token: exactly its own snapshot.
@@ -2103,7 +2144,9 @@ The six notes deferred in PR #2:
   no-op there.
 - **New specs:**
   - control plane down: the data plane keeps serving, the readiness of
-    running pods holds, and a new data plane pod stays not Ready;
+    running pods holds, a new data plane pod stays not Ready and is not
+    restarted by its liveness probe, and a data plane container killed in
+    place comes back Ready from its persisted state (3.9);
   - control plane rollout: no reload on any data plane pod (the `reload_key`
     case);
   - a certificate rotation reaches Lua without a reload, with the existing
