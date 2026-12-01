@@ -278,10 +278,16 @@ Pod spec of the data plane:
   PR 7. The image already chowns these directories (`rootfs/Dockerfile`);
 - a ServiceAccount without any Role or RoleBinding.
 
-**Validator pod**: the same image and pod spec as a data plane pod, with the
-agent started in `--role=validator` and the hardening of 7.4 (read-only root
-filesystem, egress only to the control plane). It serves no traffic: no Service selects
-it for ports 80/443, and NGINX is only started as `nginx -t`.
+**Validator pod**: the same image as a data plane pod and the same token
+layout (no API token, one projected agent token), with the agent started in
+`--role=validator` and the hardening of 7.4 (read-only root filesystem,
+egress only to the control plane). One difference in the security context:
+the validator's agent runs as uid 0 with every capability dropped except
+`SETUID`, `SETGID` and `KILL`, and runs `nginx -t` as uid 101, so the
+process that handles a hostile candidate cannot signal the agent or read its
+token and client key (7.4). The data plane keeps today's uid 101 for both.
+It serves no traffic: no Service selects it for ports 80/443, and NGINX is
+only started as `nginx -t`.
 
 ### 3.4 Binding a data plane to its IngressController
 
@@ -1502,9 +1508,10 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
 ### 7.4 The validator
 
 - **Deployment.** A Deployment `ingress-nginx-validator` of the data plane
-  image, run as `--role=validator`. The pod spec is that of a data plane pod
-  (no API token, one projected agent token), with no Service on 80/443 and no
-  GeoIP or TLS volumes beyond the agent client certificate.
+  image, run as `--role=validator`. The token layout is that of a data plane
+  pod (no API token, one projected agent token), the security context is the
+  two-uid one below, and there is no Service on 80/443 and no GeoIP or TLS
+  volume beyond the agent client certificate.
 - **Connection.** It connects to the control plane like an agent. The
   registry lists its ServiceAccount in a validator pool, and a validator
   identity never receives snapshots.
@@ -1564,37 +1571,69 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
 - **Lifetime after a hostile candidate.** Wiping files does not remove a
   compromised process, so every validation ends with a clean-up, and the
   validator is built so that a compromised `nginx -t` cannot outlive its
-  request or change later answers:
-  - the agent runs `nginx -t` as a child in its own process group and, after
-    it returns or times out, kills every process in the container other
-    than itself and PID 1 (same uid, so no privilege is needed), then checks
-    `/proc` that none is left;
-  - the agent marks itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`), so a
-    process of the same uid cannot `ptrace` it or write
-    `/proc/<agent>/mem`, and cannot change the agent's answers or read its
-    client key from memory;
-  - the root filesystem is read-only (`readOnlyRootFilesystem: true`); the
-    only writable paths are the managed roots and `/tmp`, which are wiped
-    after each request, so nothing planted there survives into the next
-    request;
+  request, change later answers or take the validator's credentials. A
+  clean-up run by a process of the same uid as `nginx -t` cannot promise
+  that: the child could `SIGSTOP` the agent (non-dumpable stops `ptrace`,
+  not signals) and read the token and client key. The validator therefore
+  separates the two by uid:
+  - **Two uids.** The agent runs as uid 0 with `capabilities.drop: [ALL]`
+    and `add: [SETUID, SETGID, KILL]`, `allowPrivilegeEscalation: false`
+    and no `fsGroup`. It starts `nginx -t` with
+    `SysProcAttr.Credential` set to uid 101 / gid 82 (the image's
+    `www-data`, as today) in its own process group. The change from uid 0
+    to 101 clears every capability of the child, and `no_new_privs`
+    (from `allowPrivilegeEscalation: false`) keeps it from regaining any
+    through `execve`. The uid-101 child cannot signal, `ptrace` or read
+    `/proc/<pid>/environ` of the uid-0 agent or of PID 1.
+  - **Credentials unreadable by the child.** The projected token and the
+    client TLS Secret are mounted with `defaultMode: 0400`; with no
+    `fsGroup` they are owned by uid 0, so the child cannot open them. The
+    agent also marks itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) as
+    defense in depth.
+  - **Candidate files** are written by the agent, readable by gid 82 and
+    not writable by the child; the managed roots and `/tmp` are owned by
+    uid 0, so the child can create files only in the per-request scratch
+    directory the agent hands it.
+  - **Reliable clean-up.** After `nginx -t` returns or times out, the agent
+    sends `SIGKILL` to every process of uid 101 (it holds `CAP_KILL`, and
+    the child cannot stop it), checks `/proc` that none is left, and wipes
+    the managed roots, the scratch directory and `/tmp`. If any uid-101
+    process survives, the agent reports the failure and exits; the
+    container restarts, which ends every process of the container.
+  - **Liveness probe, mandatory.** The validator pod has a liveness probe
+    on `/livez` with `periodSeconds: 5` and `failureThreshold: 2`, and the
+    chart does not let it be disabled for validators. It is not what
+    bounds a hostile child (the uid split is); it bounds an agent that
+    hangs for any other reason, so a stuck validator does not keep a slot
+    in the pool for long.
+  - **The control plane side.** A validator stream carries at most one
+    request at a time. The control plane sends the next request on a stream
+    only after the previous `ValidateResult`, which carries the agent's
+    clean-up status; a missing result within the budget closes the stream,
+    and the validator must reconnect before it gets another request.
+  - the root filesystem is read-only (`readOnlyRootFilesystem: true`);
   - a NetworkPolicy allows the validator egress only to the control plane
     Service and DNS. That does not stop a slow leak through DNS queries,
     which cluster DNS policy would have to address and this design does
-    not;
-  - the validator's token and client key are files the same uid can read,
-    so a candidate can copy them. What it can do with them is bounded on
-    the control plane side: one stream per pod UID (a second stream for the
-    same pod is refused while the first is open), and the stream's peer
-    address must equal the pod's `status.podIP` (4.4), so a copied token is
-    useless from anywhere else. Killing the agent ends the container,
-    because the agent is `dumb-init`'s only child;
-  - if a request times out or any process survives the kill, the agent
-    reports the failure and exits; the container restarts, and the control
-    plane routes nothing to that validator until it reconnects.
+    not.
+
+  **Cost.** The validator does not meet the Pod Security `restricted`
+  profile: it runs as uid 0 with three added capabilities. `SETUID`,
+  `SETGID` and `KILL` are in the `baseline` profile's allowed list (as is
+  `SYS_CHROOT`, which today's chroot image already adds), so the
+  validator's namespace needs `baseline`. The
+  platform namespace holds it, not a tenant namespace. A cluster that
+  allows only `restricted` everywhere runs with
+  `--admission-validation=disabled` (render-only, today's behaviour).
+  A second container with its own uid was considered and rejected: a
+  process that persists in that container would see every later
+  candidate, and only a container restart removes it, which the kubelet's
+  restart backoff makes unusable as a per-request step.
 
   What this bounds: a compromised `nginx -t` sees one request (its own
-  candidate, with placeholders), and is gone before the next request is
-  accepted. It does decide its own result: it can make its own candidate
+  candidate, as sent under 7.4 "What the validator receives"), cannot take
+  the validator's token or client key, and is gone before the next request
+  is accepted. It does decide its own result: it can make its own candidate
   pass admission. That candidate then reaches the target's agent, whose own
   `nginx -t` and reload run it in the target's data plane, the tenant whose
   Ingress it is. That is today's reload-path risk, limited to one
@@ -2189,7 +2228,7 @@ green. The default stays `legacy` until PR 11.
 | 6 | gRPC transport + identity | server (mTLS, TokenReview, bound claims, implicit registry entry, token expiry, blob service), client; the `certs` subcommand with the profile of 4.5; per-entry fake certificates from a Secret (3.7), split mode only; `cmd/dataplane` becomes the agent binary | goldens `grpc`; interceptor and certificate table tests (9.2) |
 | 7 | images | distroless control plane image; data plane image with the agent; chroot variant | image build CI; e2e still legacy |
 | 8 | chart + e2e framework, split mode (opt-in) | values from 8.2 (two-step switch, routing of `customTemplate` and `extra*`), bootstrap Job, RBAC of 8.2 bound only to the control plane, NetworkPolicies, agent TLS Secret + Role, `/livez`, shell-less `/wait-shutdown`, split static manifests; framework deploys split and moves the call sites of 9.4; specs 1 and 2 enabled for the split column only; deferred notes 1, 2, 5, 6 | e2e split column (non-blocking); legacy column unchanged |
-| 9 | admission | validator role, pool, placeholders, validator clean-up (7.4), `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled for the split column only; notes 3, 4 | spec 3; admission golden |
+| 9 | admission | validator role, pool, placeholders, two-uid validator and clean-up (7.4), mandatory `/livez` probe, `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled for the split column only; notes 3, 4 | spec 3; admission golden |
 | 10 | many IngressControllers | registry ConfigMap, shared informers + per-entry views (3.5), scoped getters (6.2), per-entry status/events, per-entry fake certificates; the "nothing of another IngressController" half of spec 2 | two-entry golden fixture; two-tenant e2e; memory check |
 | 11 | default flip | `split` default in the chart; e2e split column blocking; docs | full e2e |
 | 12 | remove legacy mode (next major) | delete the in-process wiring from `cmd/nginx`; legacy flags removed | — |
@@ -2357,10 +2396,15 @@ claims are missing; this design refuses instead (4.4).
 - A `data`-less Secret manifest applied by Helm, client-side apply and
   server-side apply (and the common GitOps tools in self-heal mode) leaves
   the `data` written by the control plane alone (4.5); PR 8 tests it.
-- A same-uid process cannot reach a non-dumpable agent (no
-  `CAP_SYS_PTRACE` in the validator pod), and killing every other process
-  in the container after each validation leaves nothing running (7.4);
-  PR 9 tests it with a candidate that forks a background process.
+- In the validator, a uid-101 child started by a uid-0 agent that holds only
+  `SETUID`, `SETGID` and `KILL` ends up with no capabilities, cannot signal
+  or `ptrace` the agent or PID 1, cannot open the 0400 root-owned token and
+  client key, and is reliably killed by the agent's `SIGKILL` sweep (7.4).
+  This follows from Linux permission rules and was not run here. PR 9
+  tests it with a candidate that forks a background process which tries
+  to `SIGSTOP` the agent, read the token and the client key, and dial the
+  control plane, and asserts that every step fails and the process is gone
+  before the next request.
 - Nodes carry `topology.kubernetes.io/zone` where topology-aware routing is
   used, as today's code already assumes (3.6).
 - Memory and latency figures in 3.5 and 9.5 are expectations and budgets,
