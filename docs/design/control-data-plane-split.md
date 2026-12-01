@@ -3,8 +3,8 @@
 Status: proposal. Implementation PRs reference this document; they may change
 it when the code says otherwise.
 
-Reading time: about 40 minutes. Sections 3, 4 and 7 hold the decisions;
-section 10 is the PR plan; section 12 lists what the owner still has to decide.
+Sections 3, 4 and 7 hold the decisions; section 10 is the PR plan; section 12
+lists what the owner still has to decide.
 
 ## Summary
 
@@ -208,7 +208,7 @@ only has to allow data plane egress to one Service port.
 | `nginx.go` `generateTemplate`, `createLuaConfig`, `createOpentelemetryCfg`, the bodies built in `configureBackends`/`configureCertificates`/`updateStreamConfiguration` | controller | yes (builds bytes) | no |
 | `nginx.go` `testTemplate`, `OnUpdate` file write + `nginx -s reload`, `Start`/`Stop`/`start` (process), `awaitWorkersReload` | controller | no | yes |
 | `nginx.go` the HTTP POSTs to `127.0.0.1:10246` and the TCP send to `:10247` | controller | no | yes |
-| `nginx.go` `setupSSLProxy` + `internal/ingress/controller/tcpproxy` (SSL passthrough listener on :443) | controller | no | yes (data path) |
+| `nginx.go` `setupSSLProxy` + `pkg/tcpproxy` (SSL passthrough listener on :443) | controller | no | yes (data path) |
 | `internal/ingress/status`, `setupLeaderElection` (`status.go`) | controller | yes | no |
 | `internal/admission/controller` (webhook server) | controller | yes | no |
 | `internal/ingress/metric/collectors/socket.go` (Lua monitor socket `/tmp/nginx/prometheus-nginx.socket`) | controller | no | yes |
@@ -309,6 +309,7 @@ ingressControllers:
     defaultSSLCertificate: team-a/wildcard-tls   # optional; may be outside scope only here
     defaultBackendService: ""                    # optional
     publishService: team-a/ingress-nginx-controller
+    podSelector: "app.kubernetes.io/instance=team-a"   # status addresses (3.9)
     listenPorts: {http: 80, https: 443, default: 8181, sslProxy: 442, health: 10254}
     sslPassthrough: false
     metrics: true
@@ -480,10 +481,12 @@ platform namespace; tenant entries serve their own classes.
 **Status addresses.** Today, without `--publish-service`, `runningAddresses`
 (`status.go` ~:183) lists the controller's own pods by the labels of
 `k8s.IngressPodDetails`. The control plane does the same per
-IngressController: it lists the data plane pods in the entry's namespace by
-the labels of the pods it has authenticated (4.4), and needs `pods` `list` in
-those namespaces. `--update-status-on-shutdown` is handled when the last
-authenticated pod of an entry goes away.
+IngressController from the API, not from its own streams (the leader may hold
+no stream of that IngressController): it lists the data plane pods in the
+entry's namespace by the entry's `podSelector` (a registry field; for the
+implicit entry, the chart's controller labels, as today) and needs `pods`
+`list` in those namespaces. `--update-status-on-shutdown` clears the status
+when that list has no running pod left.
 
 **Data plane.** Pods are independent: each holds a stream to some control
 plane replica, chosen by the Service. Any number of replicas, HPA and
@@ -799,20 +802,31 @@ The rule is today's, in the control plane, per IngressController:
   IngressController's `runningConfig`. If they are `Equal`, nothing happens.
   If `IsDynamicConfigurationEnough` (`pkg/util/ingress/ingress.go` ~:117) is
   false, the control plane re-renders `nginx.conf`, `cfg.json` and
-  `opentelemetry.toml` and sets a new `reload_key`.
+  `opentelemetry.toml`.
 - The Lua bodies are rebuilt whenever backends, L4 endpoints or servers
   differ, exactly as in `configureDynamically`.
 
-`reload_key` is
-`sha256(clearDynamic(pcfg) ‖ BackendConfigChecksum ‖ template hash ‖ facts hash)`,
-where `clearDynamic` drops what `IsDynamicConfigurationEnough` ignores
-(backends, L4 endpoints, certificates). It is **not** the `# Configuration
-checksum` line. That line (`nginx.tmpl`:10) carries
-`ConfigurationChecksum = hash(pcfg)`, which includes the backends. Two replicas
-rendering the same reload-relevant state at different moments would write
-different checksum lines. If the agent compared `nginx.conf` bytes, it would
-reload after every reconnect to another replica. `reload_key` is
-deterministic across replicas.
+`reload_key` is `sha256(nginx.conf)`. For it to be the same on every control
+plane replica, the `# Configuration checksum` line (`nginx.tmpl`:10) must be
+deterministic. Today it carries `ConfigurationChecksum = hash(pcfg)` taken at
+the moment of the reload, which includes the backends and their endpoints: two
+replicas rendering the same reload-relevant state at different moments would
+write different lines, and an agent would reload after every reconnect to
+another replica. In split mode the line carries a hash of the reload-relevant
+part only: `pcfg` with what `IsDynamicConfigurationEnough` clears (backends, L4
+endpoints, server certificates) removed, plus the `PemSHA` of
+`DefaultSSLCertificate` (tagged `json:"-"`, so `hashstructure` with the json
+tag does not see it, while `Configuration.Equal` compares it), plus
+`BackendConfigChecksum`. The goldens normalise this line, so they do not
+change. The same value feeds the `config_hash` metric.
+
+With that, `nginx.conf` bytes change exactly when a reload-relevant input
+changes, and `Snapshot.id` (a hash over the manifest) is equal across replicas
+for equal informer state. **Assumption, proven in PR 3:** the hash covers
+every field `Configuration.Equal` compares outside the cleared parts. PR 3 adds
+a test that mutates each such field and asserts that the checksum changes, and
+a test that renders twice with only endpoint changes and asserts identical
+bytes.
 
 On the agent, a snapshot is applied in today's order:
 
@@ -841,11 +855,27 @@ On the agent, a snapshot is applied in today's order:
 6. Update the local metrics (5.5), record the applied state and send
    `ApplyResult`.
 
-When `nginx -t` or a reload fails, the control plane does what `syncIngress`
-does today: it records the error, increments the reload error count, emits a
-Warning `RELOAD` Event (now on the reporting data plane pod) and does not
-advance that IngressController's `runningConfig`. The next sync re-renders
-and re-sends, so the retry behaviour stays the same.
+Two kinds of state are kept apart in the control plane:
+
+- **Rendered state**, per replica and per IngressController: `runningConfig`
+  and the last snapshot. It advances when the replica renders, as
+  `runningConfig` advances after `OnUpdate` today; it does not wait for acks,
+  because a replica may hold none, some or all streams of an
+  IngressController.
+- **Apply status**, per pod: the last `ApplyResult` of each stream the replica
+  holds, exported as metrics and Events. It never feeds the rendering.
+
+When an agent reports `NGINX_TEST_FAILED` or `RELOAD_FAILED`, the replica that
+holds its stream does what `syncIngress` does on an `OnUpdate` error today: it
+records the error, increments the reload error count, emits a Warning `RELOAD`
+Event (now on the reporting data plane pod) and resets its `runningConfig` for
+that IngressController, so the next sync re-renders and re-sends with the same
+rate limit. A partial failure (some pods of one IngressController fail, others
+apply) is reported per pod: pods that failed keep their previous
+configuration and stay Ready, the others run the new one, and the
+IngressController's apply status metric shows the split. `nginx -t` is
+deterministic for one image and one set of facts, so a partial failure points
+at differing images or facts, and the Event says so.
 
 Agent-side files are managed files: after a successful apply the agent removes
 files under its managed roots that the snapshot no longer lists. Today stale
@@ -1450,12 +1480,13 @@ The README in `testdata/golden/` is updated in the same PRs: transports,
 The interceptor gets a table test of the spec-2 cases:
 
 - no client certificate, or one from another CA: the handshake fails;
-- a valid certificate with:
-  - another ServiceAccount's token: `PermissionDenied`, no snapshot;
+- a valid certificate with, in the order the checks run (4.4):
   - a token for the wrong audience: `Unauthenticated`;
   - a token without bound pod claims: `Unauthenticated`;
-  - a pod UID mismatch: `Unauthenticated`;
-  - its own token: exactly its own snapshot.
+  - a pod UID or ServiceAccount mismatch: `Unauthenticated`;
+  - a pod-bound token of a ServiceAccount with no registry entry:
+    `PermissionDenied`, no snapshot;
+  - its own pod-bound token: exactly its own snapshot.
 
 A validator identity sending `ApplyResult` is refused. An agent identity
 sending `ValidateResult` is refused. Path traversal in a manifest
@@ -1475,8 +1506,18 @@ Framework changes:
 - the control plane log dump (removed in PR #2 until the pods differ) comes
   back;
 - spec 2 gets a small test client in `test/e2e/framework` that speaks the
-  agent protocol with the shared client certificate and a token minted by
-  `CreateToken`, which the spec already does.
+  agent protocol with the shared client certificate. The spec already mints
+  its tokens with `CreateToken`, but without `BoundObjectRef`, so they carry
+  no pod claims and 4.4 refuses all of them. PR 8 changes the spec: the own
+  token is bound to the nginx pod (`BoundObjectRef` kind Pod); the other
+  ServiceAccount's token is bound to a pod of that ServiceAccount the spec
+  starts, so it fails at the registry lookup (`PermissionDenied`) rather than
+  at the claims check; the wrong-audience token stays bound to the nginx pod,
+  so only the audience differs. The spec's comment already accepts
+  `Unauthenticated` or `PermissionDenied`;
+- spec 3's last step (`assertNoKubernetesAPICredentials(f, f.NginxPod())`)
+  changes to the validator pod that ran the check (7.6), since `nginx -t` no
+  longer runs in the nginx pod.
 
 The six notes deferred in PR #2:
 
@@ -1669,6 +1710,9 @@ claims are missing; this design refuses instead (4.4).
   supports.
 - `nginx -t` with placeholder TLS, CA, CRL and auth material accepts and
   rejects the same configurations as with the real material (7.4).
+- The deterministic checksum line covers every reload-relevant field that
+  `Configuration.Equal` compares, and the stock template renders no
+  endpoint-level data into `nginx.conf` (4.6); PR 3 proves both with tests.
 - Memory and latency figures in 3.5 and 9.5 are expectations and budgets,
   not measurements.
 - The exact data plane volume layout for a writable `/etc/nginx/nginx.conf`
