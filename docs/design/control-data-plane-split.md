@@ -1876,7 +1876,7 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
 
 | Mode | What runs | Purpose |
 | --- | --- | --- |
-| `legacy` (default until PR 11) | today's single process. After PR 4 it is the control plane and the agent library in one process, wired by the in-process transport, with the agent's `legacy` profile (4.6) | no behaviour change, proven by the shared goldens; it is how the refactor is proven |
+| `legacy` (default until release N+1, PR 11) | today's single process. After PR 4 it is the control plane and the agent library in one process, wired by the in-process transport, with the agent's `legacy` profile (4.6) | no behaviour change, proven by the shared goldens; it is how the refactor is proven |
 | `split` | control plane pods + data plane pods + validator pods | target |
 
 No transitional two-container mode, with the control plane and the agent in
@@ -1988,8 +1988,9 @@ fixed set of named Secrets, which is what "read-mostly" means here.
 
 No `create` on Secrets at run time and no write to any Secret it did not get
 by name. The bootstrap Job has its own short-lived ServiceAccount with
-`secrets` `create`/`get` in the control plane and release namespaces, deleted
-with the hook, as the webhook's certgen Job has today.
+`secrets` `create`/`get` in the control plane and release namespaces, and
+`deployments`/`daemonsets` `get` in the release namespace for the upgrade
+guard of 8.5, deleted with the hook, as the webhook's certgen Job has today.
 
 ### 8.3 Flags
 
@@ -2126,6 +2127,30 @@ Steps:
 
 A fresh install sets both values at once; nothing is migrated, and the data
 plane pods wait for the control plane.
+
+**Guard against skipping step 2.** Once `controller.split.enabled` becomes
+the default (PR 11), a plain `helm upgrade` of an existing legacy install
+would otherwise be the single unsafe step above: the webhook Service would
+move to control plane pods that are not Ready, and the data plane would roll
+before any snapshot exists. Two things prevent it:
+
+- **The defaults flip in two releases.** PR 11 makes
+  `controlPlane.enabled=true` the default in release N, which is step 2 on
+  its own and safe. `controller.split.enabled=true` becomes the default only
+  in release N+1, so following the releases runs steps 2 and 3 in order.
+- **The bootstrap Job refuses step 3 without step 2.** When
+  `controller.split.enabled` is true, the pre-install/pre-upgrade hook Job
+  (4.5) also checks the cluster: if the release's controller Deployment or
+  DaemonSet still runs under the legacy ServiceAccount (a legacy install
+  about to be switched) and the control plane Deployment does not exist or
+  is not `Available`, the Job fails with a message naming step 2. A failed
+  pre-upgrade hook stops the upgrade before anything is applied. A fresh
+  install has no legacy controller and passes; a correct step 3 finds the
+  control plane `Available` and passes. The check reads the cluster at hook
+  time, not at render time, so it works for renderers without cluster
+  access that run Helm hooks (they run the Job as a pre-sync hook). A tool
+  that skips hooks gets no guard and relies on the release notes, as it
+  already does for the PKI bootstrap.
 
 During step 2 the legacy pods can still read the new PKI Secrets with
 today's `secrets` `list` (as they can read every Secret today), though not
@@ -2424,7 +2449,7 @@ green. The default stays `legacy` until PR 11.
 | 8 | chart + e2e framework, split mode (opt-in) | values from 8.2 (two-step switch, routing of `customTemplate` and `extra*`), bootstrap Job, RBAC of 8.2 bound only to the control plane, NetworkPolicies, agent TLS Secret + Role, `/livez`, shell-less `/wait-shutdown`, split static manifests; framework deploys split and moves the call sites of 9.4; specs 1 and 2 enabled for the split column only; deferred notes 1, 2, 5, 6 | e2e split column (non-blocking); legacy column unchanged |
 | 9 | admission | validator role, pool, placeholders, scope check and isolated rendering for untrusted callers (7.4), trusted-caller flags, two-uid validator and clean-up (7.4), mandatory `/livez` probe, `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled for the split column only; notes 3, 4 | spec 3; admission golden |
 | 10 | many IngressControllers | registry ConfigMap, shared informers + per-entry views (3.5), scoped getters (6.2), per-entry status/events, per-entry fake certificates; the "nothing of another IngressController" half of spec 2 | two-entry golden fixture; two-tenant e2e; memory check |
-| 11 | default flip | `split` default in the chart; e2e split column blocking; docs | full e2e |
+| 11 | default flip | in release N `controlPlane.enabled=true` by default, in release N+1 `controller.split.enabled=true` (8.5); the bootstrap Job's upgrade guard; e2e split column blocking; docs | full e2e; an upgrade test from a legacy install with only N+1 defaults fails at the hook, and one through N succeeds |
 | 12 | remove legacy mode (next major) | delete the in-process wiring from `cmd/nginx`; legacy flags removed | — |
 
 PRs 2 and 5 are pure refactors under `legacy`. PR 3 adds split-only code
