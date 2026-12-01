@@ -97,7 +97,9 @@ validator) the attacker gets at most:
 
 - the configuration of **that pod's IngressController**: its `nginx.conf`,
   the Secret material its own Ingresses reference (TLS keys, CA, CRL, auth
-  files), its Lua bodies and its TCP/UDP endpoints;
+  files), the data of the ConfigMaps its configuration references (header
+  maps, FastCGI params), its Lua bodies and its TCP/UDP endpoints, all
+  resolved inside its scope (6.2);
 - the agent's mTLS client certificate and its projected token. That token has
   the audience `ingress-nginx-control-plane.<cp-namespace>.svc`, so the
   Kubernetes API server refuses it. Presenting it to the control plane yields
@@ -108,6 +110,9 @@ The attacker must not get:
 
 - any token the Kubernetes API server accepts (spec 1 in `split_plane.go`);
 - any other IngressController's configuration or Secret material (spec 2);
+- the data of any Secret, ConfigMap, Service or EndpointSlice outside its
+  IngressController's scope, except the objects the administrator names in
+  the registry entry (6.2);
 - a way to make the control plane run NGINX, `nginx -t` or Lua next to the API
   token (spec 3: no container of the control plane pod can run nginx);
 - Secrets that no Ingress of their IngressController references, even in the
@@ -337,6 +342,17 @@ Rules:
 - Each entry is reloaded on change. Removing an entry closes that identity's
   streams. Its data plane keeps serving its last configuration but gets no
   updates.
+- **Trust boundary of an identity.** Whoever can run a pod under the entry's
+  ServiceAccount in the data plane namespace (or create
+  `serviceaccounts/token` for it and bind the token to a pod there) and read
+  the agent TLS Secret in that namespace receives the full snapshot: every
+  TLS key the IngressController serves, including Secrets from the other
+  namespaces of its `scope` and the administrator-chosen
+  `defaultSSLCertificate`. When `scope` is wider than the data plane's own
+  namespace, this is a privilege the namespace's admins did not have before.
+  The administrator should put the data plane in a namespace whose admins
+  may see everything in the scope, or keep the scope to that namespace. The
+  chart documentation says the same.
 
 Why not a CRD? A registry ConfigMap is enough to ship and prove the split,
 adds no API that would need versioning, and maps one-to-one onto the existing
@@ -370,7 +386,7 @@ store/model/render pipeline per IngressController**:
   namespace filter, parsed-annotation cache, SSL store and secret-to-ingress
   map, and registers its own event handlers on the shared informers. In
   practice it is today's `k8sStore` with its informer construction lifted
-  out.
+  out. Its object getters are scoped to the entry (6.2).
 - **A per-IngressController sync queue** with its own rate limiter
   (`--sync-rate-limit`), its own `runningConfig` and its own last rendered
   snapshot.
@@ -1035,44 +1051,77 @@ control plane:
 - ConfigMap-referenced material: `ssl-dh-param`
   (`AddOrUpdateDHParam`, `ssl.go` ~:332, read in `generateTemplate` ~:576) and
   `ssl-session-ticket-key` (`writeSSLSessionTicketKey`, `store.go` ~:1169);
-- `--default-ssl-certificate` and the fake certificate (3.7).
+- `--default-ssl-certificate` and the fake certificate (3.7);
+- not Secret material, but tenant-visible data from other objects: the
+  `Data` of ConfigMaps named by `proxy-set-headers` and `add-headers` (in the
+  controller ConfigMap, rendered into `nginx.conf`, `nginx.go` ~:557-570), by
+  the `custom-headers` and `auth-proxy-set-headers` annotations and by the
+  FastCGI params annotation; Service and EndpointSlice data for backends and
+  TCP/UDP services.
 
 The paths and modes are those of today (`files.txt` in the goldens), so
 `nginx.conf` references them unchanged.
 
-### 6.2 Scope enforcement: never another tenant's material
+### 6.2 Scope enforcement: never another tenant's objects
 
-The control plane resolves Secret references in a view only inside that
-IngressController's scope:
+The rule is enforced **in the per-view getters**, not per annotation. Every
+lookup a view makes into the shared caches goes through one of
+`GetSecret`, `GetConfigMap`, `GetService`, `GetServiceEndpointsSlices` and
+the SSL store (`store.go` ~:1130-1150; today `GetConfigMap` is a plain
+`listers.ConfigMap.ByKey`). In a registry entry's view these getters answer
+"not found" for any key whose namespace is outside the entry's scope. A
+reference added later by a new annotation or ConfigMap key is covered without
+touching its parser.
 
-- For **registry entries**, the namespace scope is a hard boundary.
+- For **registry entries**, the namespace scope is a hard boundary for every
+  object kind.
   - An Ingress outside the scope is not part of the view, whatever class it
     names.
   - A Secret reference (TLS `secretName`, `auth-secret`, `auth-tls-secret`,
-    `proxy-ssl-secret`, the ConfigMap keys above) that resolves to a
-    namespace outside the scope is treated as a missing Secret: the location
-    is denied, or the server falls back to the default certificate, as today
-    for a missing Secret. An Event on the Ingress explains why.
+    `proxy-ssl-secret`, `ssl-dh-param`) that resolves outside the scope is
+    a missing Secret: the location is denied, or the server falls back to
+    the default certificate, as today for a missing Secret.
+  - A ConfigMap reference that resolves outside the scope is a missing
+    ConfigMap, with today's handling of a missing one:
+    - `proxy-set-headers` and `add-headers` in the controller ConfigMap
+      (`nginx.go` ~:557-570): logged and rendered with no extra headers;
+    - the `custom-headers` annotation (`customheaders/main.go` ~:109, which
+      today has no namespace check at all), `auth-proxy-set-headers`
+      (`authreq/main.go` ~:449-460) and the FastCGI params annotation
+      (`fastcgi/main.go` ~:135): the location is denied.
+  - A Service reference outside the scope (a cross-namespace backend, or a
+    Service in the TCP/UDP ConfigMaps read by `getStreamServices`,
+    `controller.go` ~:467) resolves to no endpoints, so other tenants'
+    endpoint IPs stay out of the backends and stream bodies.
+  - Every such denial emits a Warning Event on the Ingress (on the
+    controller ConfigMap, for its own keys) naming the reference and the
+    scope.
   - `allow-cross-namespace-resources` (`config.go` ~:100, checked in
     `objectRefAnnotationNsKey`, `store.go` ~:1014, and in the annotation
     parsers) still works, but only **within** the scope.
-  - The only exceptions are `defaultSSLCertificate` and
-    `defaultBackendService`, which the administrator writes into the entry.
-- Without this rule, tenant A could set `allow-cross-namespace-resources:
-  "true"` in a ConfigMap they control and reference
+- **Exceptions** are only the objects the administrator writes into the
+  registry entry: the controller ConfigMap itself, the TCP/UDP ConfigMaps,
+  `defaultSSLCertificate` and `defaultBackendService`. They are resolved by
+  the control plane outside the per-view getters. References *inside* those
+  objects (for example `proxy-set-headers` in the controller ConfigMap, or a
+  Service named in the TCP ConfigMap) are tenant-authored in topology B and go
+  through the scoped getters like any other reference.
+- Without this rule, tenant A could write `proxy-set-headers:
+  team-b/app-config` into the controller ConfigMap they own, or set
+  `allow-cross-namespace-resources: "true"` and reference
   `auth-tls-secret: team-b/tls`, and the control plane would ship team-b's
-  material to A's data plane.
+  data to A's data plane.
 - For the **implicit single entry** (flags only), the scope is what the flags
   say (`--watch-namespace` / `--watch-namespace-selector`, cluster-wide by
-  default). Behaviour is unchanged: one IngressController cannot leak to
-  another, because there is no other.
-- The same rule applies to Service references in the TCP/UDP ConfigMaps
-  (`getStreamServices`, `controller.go` ~:467), so other tenants' endpoint
-  IPs stay out of the stream body.
+  default), and the getters are unscoped as today. Behaviour is unchanged:
+  one IngressController cannot leak to another, because there is no other.
 
 The tests in section 9 check this per blob: a fixture with two
-IngressControllers asserts that no blob of A contains any byte sequence of B's
-Secrets.
+IngressControllers asserts that no blob of A contains any byte sequence of
+B's Secrets or of the data of B's ConfigMaps, with one cross-scope reference
+of each kind above (Secret annotation, `custom-headers`,
+`auth-proxy-set-headers`, FastCGI params, `proxy-set-headers` and
+`add-headers` in A's controller ConfigMap, a TCP ConfigMap Service).
 
 ### 6.3 htpasswd and auth files
 
@@ -1387,8 +1436,9 @@ agent.
 ### 8.4 `--watch-namespace`, selectors and IngressClass in the new layout
 
 - In the implicit entry the semantics are unchanged.
-- In registry entries `scope` replaces both flags. It is also the Secret
-  boundary (6.2), which is new.
+- In registry entries `scope` replaces both flags. It is also the boundary
+  for every Secret, ConfigMap, Service and EndpointSlice lookup (6.2), which
+  is new.
 - Class matching is per entry and uses today's code
   (`store.GetIngressClass`, `ingressclass.Configuration`).
 - An Ingress matched by two entries (same class, overlapping scopes) cannot
@@ -1469,8 +1519,11 @@ fixtures and the same `golden/` directories:
    - each entry's artefacts must equal a single-controller run of only its
      own objects;
    - no blob of one entry may contain a byte sequence of the other entry's
-     Secret data;
-   - a cross-scope `auth-tls-secret` reference is denied (6.2).
+     Secret data or ConfigMap data;
+   - a cross-scope reference of each kind listed at the end of 6.2 (Secret
+     annotation, `custom-headers`, `auth-proxy-set-headers`, FastCGI params,
+     `proxy-set-headers` / `add-headers`, TCP ConfigMap Service) is denied
+     and produces a Warning Event.
 
 The README in `testdata/golden/` is updated in the same PRs: transports,
 "Not covered" and the admission path.
