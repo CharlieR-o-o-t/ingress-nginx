@@ -373,7 +373,9 @@ selector, builds its own informer factories (~:318-362), parses annotations
 against its one backend configuration and filters by class at event time
 (~:400-560). Several package globals are per-process: `cfgPath`, `luaCfgPath`,
 `file.DefaultSSLDirectory`, `auth.AuthDirectory`, `nginx.StatusPort`,
-`nginx.StreamPort` and `k8s.IngressPodDetails`.
+`nginx.StreamPort`, `nginx.MaxmindEditionIDs` / `nginx.MaxmindEditionFiles`,
+`k8s.IngressPodDetails`, `k8s.IngressNodeDetails`, and the annotation
+parser's `parser.AnnotationsPrefix` and `parser.EnableAnnotationValidation`.
 
 The control plane keeps the parsing semantics by running **one
 store/model/render pipeline per IngressController**:
@@ -392,7 +394,13 @@ store/model/render pipeline per IngressController**:
   (`--sync-rate-limit`), its own `runningConfig` and its own last rendered
   snapshot.
 - **Per-IngressController values in place of globals:** the pod details for
-  events and status, the fake certificate (3.7) and the host facts (3.6).
+  events and status, the fake certificate (3.7), the GeoIP edition list and
+  the host facts with the zone (3.6).
+- **Control-plane-wide in v1:** `--annotations-prefix` and
+  `--enable-annotation-validation` stay process globals of the parser and
+  apply to every entry; the registry has no field for them. Making them per
+  entry means threading them through every parser, which is not needed to
+  ship the split (open question 10).
 
 Memory: the raw objects are cached once, so N IngressControllers cost one
 copy of the cluster objects plus N parsed views, instead of N copies of both.
@@ -418,16 +426,44 @@ pins them because of that:
 | chroot | `os.Stat("/chroot")` in `cmd/nginx/main.go` ~:152 |
 | Lua status/stream ports | `nginx.StatusPort`, `nginx.StreamPort` (flags `--status-port`, `--stream-port`) |
 | `getenv` template function | `template.go` funcMap: `os.Getenv` of the rendering process |
+| GeoIP databases present | `nginx.GeoLite2DBExists` (`maxmind.go` ~:69) fills `MaxmindEditionFiles` from `/etc/ingress-controller/geoip/`; `store.setConfig` turns `use-geoip2` off when they are missing (`store.go` ~:1229) |
+| zone of the node | `getIngressPodZone` (`controller.go` ~:152-163) reads `k8s.IngressNodeDetails` labels for topology-aware routing; used for backends, the default backend and TCP/UDP services (`controller.go` ~:542, ~:619, ~:954, ~:1211) |
 
-After the split, the control plane runs elsewhere, so each fact is reported by
-the agent in its `Hello` (4.3). The control plane treats facts as untrusted
-input. It validates ranges, parses IPs and caps lengths, and uses them only to
-render that agent's own IngressController. A lying agent can only break its
-own configuration.
+After the split, the control plane runs elsewhere, so each fact except the
+zone is reported by the agent in its `Hello` (4.3), and again in a
+`FactsUpdate` when it changes (today only the GeoIP databases can change
+after start, 6.4). The control plane treats facts as untrusted input. It
+validates ranges, parses IPs and caps lengths, and uses them only to render
+that agent's own IngressController. A lying agent can only break its own
+configuration.
+
+**The zone is not a reported fact.** The control plane derives it itself:
+it already GETs the authenticated pod (4.4 step 3), reads `spec.nodeName`
+and takes the node's `topology.kubernetes.io/zone` label (`nodes` `get`,
+which today's ClusterRole already grants). Taking it from the `Hello` would
+let an agent pick which zone's endpoints it receives; that is not a leak
+(the endpoints are its own Services'), but there is no reason to trust it.
+`getIngressPodZone` then takes the zone as a parameter instead of reading
+the `k8s.IngressNodeDetails` global.
 
 Pods of one data plane normally report the same facts. The control plane
-renders once per distinct fact set (render key = IngressController + facts
-hash) and sends each agent the rendering for its facts. Usually there is one.
+renders once per distinct render key and sends each agent the rendering for
+its key. Usually there is one. The render key is:
+
+- `nginx.conf`, `cfg.json` and the files: IngressController + facts hash;
+- the backends and stream bodies: the same, plus the zone, but only when the
+  view has at least one Service with topology-aware routing in use
+  (`service.kubernetes.io/topology-mode: auto` or
+  `trafficDistribution: PreferClose`) and `--enable-topology-aware-routing`
+  is set. Otherwise the zone is left out of the key, and all pods share one
+  backends body as today.
+
+The zone affects only endpoint lists, which `IsDynamicConfigurationEnough`
+clears, so `reload_key` does not vary by zone, and pods in different zones
+differ only in their backends and stream bodies. With topology-aware routing
+in use, an IngressController spread over three zones costs three backends
+bodies per change instead of one. The servers body does not depend on the
+zone.
 
 `getenv`: the stock template does not call it, but custom templates may. In
 split mode the function reads from an allowlisted map the agent reports
@@ -566,6 +602,7 @@ message AgentMessage {
     Hello hello = 1;
     ApplyResult apply_result = 2;
     ValidateResult validate_result = 3;
+    FactsUpdate facts_update = 4;
   }
 }
 
@@ -587,6 +624,12 @@ message HostFacts {
   int32 status_port = 7;            // Lua status/configuration port (10246)
   int32 stream_port = 8;            // Lua stream configuration port (10247)
   map<string, string> template_env = 9;
+  repeated string geoip_databases = 10;  // edition files present in /etc/ingress-controller/geoip (6.4)
+  // No zone: the control plane derives it from the pod's node (3.6).
+}
+
+message FactsUpdate {
+  HostFacts facts = 1;              // full set; sent when a fact changes after Hello
 }
 
 message AppliedState {
@@ -1218,10 +1261,42 @@ is exactly that list.
 
 ### 6.4 GeoIP
 
-The control plane needs only the edition list (`--maxmind-edition-ids`) to
-render the `geoip2` directives (`MaxmindEditionFiles`). The databases are
-needed only where NGINX runs. They are large (tens of MB) and not
-tenant-specific, so they are **not** shipped over gRPC. Two supported ways:
+Rendering depends on **which database files exist on the rendering host**,
+not only on the edition list. `GeoLite2DBExists` (`maxmind.go` ~:69) checks
+`/etc/ingress-controller/geoip/<edition>.mmdb` for every edition and fills
+`MaxmindEditionFiles`, which the template reads; `store.setConfig` turns
+`use-geoip2` off with a warning when any is missing (`store.go` ~:1229).
+The control plane has no files, so evaluating that check there would
+silently disable GeoIP2; dropping the check would send `geoip2` directives to
+a data plane without the files (failed download, volume not mounted), and its
+`nginx -t` would fail.
+
+So file presence is a host fact (3.6): the agent reports the edition files it
+finds in `geoip_databases`, and the control plane evaluates today's check
+against that list, per render key, in place of `GeoLite2DBExists`. A pod
+whose download has not finished renders without GeoIP2, exactly as a
+controller does today when its databases are missing at ConfigMap load.
+
+**When the files change.** Today a file watcher on the GeoIP directory only
+enqueues a sync (`nginx.go` ~:204-213). Nothing re-runs `GeoLite2DBExists`
+there, and `syncIngress` returns early when the configuration is equal, so a
+database appearing or being replaced does not reload NGINX today; the change
+takes effect with the next reload for any other reason (or the next
+controller ConfigMap change, which re-runs the check). After the split:
+
+- when the **set** of present files changes (a download finished, a volume
+  was mounted later), the agent sends a `FactsUpdate`. The control plane
+  re-renders for the new fact set; if that turns `use-geoip2` on, the
+  snapshot carries a new `reload_key`, and the pod reloads through the normal
+  flow (4.6). This is a deliberate improvement: today such a pod stays
+  without GeoIP2 until the ConfigMap changes;
+- when only the **content** of present files changes (a periodic update),
+  nothing is sent and nothing reloads, as today. The agent starts no reload
+  outside the snapshot flow.
+
+The edition list (`--maxmind-edition-ids`, per registry entry) still drives
+rendering. The databases are large (tens of MB) and not tenant-specific, so
+they are **not** shipped over gRPC. Two supported ways to provide them:
 
 - **Volume (recommended for multi-tenant installs).** The databases are
   mounted at `/etc/ingress-controller/geoip/`, for example from an init
@@ -1234,6 +1309,9 @@ tenant-specific, so they are **not** shipped over gRPC. Two supported ways:
   variable by the chart. Today it is already in the pod next to NGINX, so
   this is no regression. It is a credential with value outside the cluster,
   so the documentation recommends the volume.
+
+The goldens gain a GeoIP fixture with the `geoip_databases` fact set and
+unset, asserting today's two renderings.
 
 ### 6.5 Sizes
 
@@ -1467,7 +1545,9 @@ Control plane (unchanged meaning):
 - rendering: `--enable-ssl-passthrough`, `--enable-metrics` (the Lua monitor
   part), `--monitor-max-batch-size`, `--maxmind-edition-ids`, the listen port
   flags, `--disable-catch-all`, `--disable-svc-external-name`,
-  `--enable-topology-aware-routing`;
+  `--enable-topology-aware-routing` (same meaning, but the zone is now that
+  of each data plane pod's node, derived by the control plane, 3.6; before
+  the split it was the controller pod's node, which is the same pod);
 - API access: `--kubeconfig`, `--apiserver-host`.
 
 In split mode the class, scope, object, status, rendering and port flags
@@ -1588,6 +1668,11 @@ fixtures and the same `golden/` directories:
      checksum-line cases from 3.7 and 4.6);
    - a reconnect with a matching `AppliedState` sends nothing, so
      `calls.txt` records `# nothing sent to NGINX`;
+   - topology-aware routing: a Service with `trafficDistribution:
+     PreferClose`, endpoints in two zones and two agents on nodes in those
+     zones. Each agent's backends body equals the legacy body recorded with
+     the controller on a node of that zone; `nginx.conf` and `reload_key`
+     are identical for both;
    - a container restart with the persisted state of 3.9 and the control
      plane unreachable: `calls.txt` records the same first apply as a fresh
      pod (`nginx -t`, reload, the three bodies) from the persisted snapshot;
