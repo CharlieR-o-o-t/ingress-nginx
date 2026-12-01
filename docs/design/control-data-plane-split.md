@@ -598,16 +598,20 @@ platform namespace; tenant entries serve their own classes.
 - **Every replica** serves gRPC and the admission webhook. Both are computed
   from the replica's own informer caches, the way two controller replicas
   each sync today.
-- **One leader**, elected with a Lease in the control plane namespace
-  (`--election-id`), does the cluster-wide singletons:
-  - Ingress status updates for every IngressController (the status syncer
-    from `internal/ingress/status`, one per entry);
-  - renewing the agent TLS material, distributing the client Secret to data
-    plane namespaces and adding per-entry fake certificates (3.7, 4.5);
-  - the `OnStartedLeading` metrics.
-- Today each controller instance elects its own leader. One Lease for all
-  entries replaces that: status writes are cheap, and one writer per Ingress
-  avoids two replicas fighting over it.
+- **Two Leases** in the control plane namespace, each with one leader among
+  the replicas:
+  - the **status Lease** (`--election-id`, today's name): Ingress status
+    updates for every IngressController (the status syncer from
+    `internal/ingress/status`, one per entry) and the `OnStartedLeading`
+    metrics. During migration legacy pods compete for it too (8.5);
+  - the **control plane Lease** (`<election-id>-control-plane`): renewing
+    the agent TLS material, distributing the client Secret to data plane
+    namespaces and adding per-entry fake certificates (3.7, 4.5). Only
+    control plane replicas hold it, so these duties run while a legacy pod
+    holds the status Lease.
+- Today each controller instance elects its own leader. One status Lease
+  for all entries replaces that: status writes are cheap, and one writer per
+  Ingress avoids two replicas fighting over it.
 
 **Status addresses.** Today, without `--publish-service`, `runningAddresses`
 (`status.go` ~:183) lists the controller's own pods by the labels of
@@ -987,6 +991,13 @@ the same way. Here:
   and, for topology A, `ingress-nginx-agent-tls` in the release namespace:
   the client leaf and the server CA certificate. It never overwrites valid
   material, so re-running it on every upgrade is safe.
+- **Ownership of `ingress-nginx-agent-tls`.** In topology A the Job creates
+  it and is its only creator; neither the chart nor the static manifests
+  render that Secret in the release namespace (Helm would refuse to adopt
+  an object it did not create). They render only the Role with
+  `resourceNames: [ingress-nginx-agent-tls]` that lets the leader renew it.
+  The chart renders the `data`-less Secret (below) only in tenant-only
+  releases (`dataPlane.controlPlaneAddress`), where no Job runs.
 - The control plane Deployment mounts `ingress-nginx-control-plane-tls`
   non-optional. The Secret exists before the first pod is created, so every
   replica, not only the leader, can serve from its first start, and there is
@@ -1352,6 +1363,25 @@ the API, so the control plane emits them **on behalf of the agent**: a
 Normal `RELOAD` Event for every `ApplyResult` with `reloaded: true` and a
 Warning `RELOAD` Event for a failure, with the reporting data plane pod as
 the involved object (today the controller pod, which is the same pod).
+
+These are API writes driven by agents, so they are bounded:
+
+- an Event is emitted only for an `ApplyResult` whose (snapshot id, result,
+  phase) differs from the last one emitted for that pod on that stream; an
+  agent that repeats a result produces nothing more;
+- the recorder is client-go's `record.NewBroadcaster()`, as today
+  (`nginx.go` ~:77), whose spam filter allows a burst of 25 Events per
+  source and involved object and then one per five minutes; every Event of
+  an agent has its own pod as the involved object, so one agent cannot use
+  up another pod's budget. Today's controller pod has the same per-pod
+  budget, so `WaitForReload` sees the same counts.
+
+**A restore reload while the control plane is down** (3.9) emits no Event
+when it happens, because the agent has no API access. The agent marks it in
+`AppliedState` (`restored: true`, with the time), and the replica that
+accepts its first stream afterwards emits one Normal `RELOAD` Event on the
+pod ("restored the persisted configuration after a container restart").
+Reload counters are the agent's and count it at once.
 
 **Change in SSL expiry metrics.** Today `ssl_expire_time_seconds` is exported
 only by the leader, so with N replicas there is one series per certificate.
@@ -1982,7 +2012,7 @@ fixed set of named Secrets, which is what "read-mostly" means here.
 | pods | get | cluster, or the data plane namespaces | **new:** bound pod check (4.4); `list` for status addresses (3.9) is already granted |
 | tokenreviews (`authentication.k8s.io`) | create | cluster | **new:** agent authentication (4.4) |
 | leases (`coordination.k8s.io`) | list, watch (cluster); get, update on the election Lease, create (control plane namespace) | as listed | leader election, as today |
-| namespaces | get | cluster (`controller.scope` installs: the one namespace) | as today |
+| namespaces | get | the scoped namespace only (`controller.scope` installs, ClusterRole with `resourceNames`) and the release namespace (Role) | as today; cluster-wide namespaces need only the `list`/`watch` of the first row |
 | secrets `ingress-nginx-control-plane-pki`, `-control-plane-tls`, `-fake-certificates` | get, watch, update, patch (`resourceNames`) | control plane namespace | **new:** renewal, rotation, per-entry fake certificates (3.7, 4.5) |
 | secrets `ingress-nginx-agent-tls` | get, watch, update, patch (`resourceNames`) | each data plane namespace (Role from the data plane chart) | **new:** client Secret distribution (4.5) |
 
@@ -2055,10 +2085,23 @@ Flags not listed above:
 
 - control plane: `--annotations-prefix` and `--enable-annotation-validation`
   (parser globals, control-plane-wide, 3.5), `--enable-ssl-chain-completion`
-  (builds certificate content), `--sync-period` (informer resync),
+  (builds certificate content; see below), `--sync-period` (informer resync),
   `--status-update-interval`, `--certificate-authority` (API client);
 - agent: `--health-check-timeout` (its probes);
 - both, each for its own listener: `--healthz-host`, `--profiler-address`.
+
+`--enable-ssl-chain-completion` is the one exception to "the control plane is
+fed only Kubernetes objects" (1.3): `fullChainCert` calls
+`certUtil.FetchCertificateChain` (`ssl.go` ~:446-462), which follows the AIA
+issuer URL of a tenant's leaf certificate, so the pod with the cluster-wide
+token would make HTTP requests to tenant-chosen URLs and parse the answers.
+Today the same request leaves the controller pod, which also holds a token,
+so for the implicit entry (one install, one IngressController) it is not
+worse than today; the flag stays off by default, and when it is set the
+chart's control plane NetworkPolicy must allow egress to the internet, which
+the release notes state. With registry entries other than the implicit one,
+the control plane refuses to start with the flag set: a tenant would steer
+requests of the platform's most privileged pod.
 
 Deprecated in split mode and removed with legacy mode: none of the
 user-facing flags. Only `NGINX_BINARY` and the hidden test flags move to the
@@ -2098,9 +2141,17 @@ no binding moves:
   RBAC. Today's ServiceAccount keeps today's bindings, and nothing more, for
   as long as legacy pods may run on it. So the legacy pods, which run NGINX,
   never hold `tokenreviews` or the named-Secret writes.
-- **One Lease.** The control plane uses the same `--election-id` in the same
-  namespace as the legacy controller, so while both run there is exactly one
-  leader among all of them and one status writer.
+- **Shared status Lease, separate control plane Lease.** The control plane
+  uses the same `--election-id` in the same namespace as the legacy
+  controller for status, so while both run there is exactly one status
+  writer among all of them. Its other leader duties (PKI renewal, client
+  Secret distribution, fake certificates) use the control plane Lease
+  (3.9), which legacy pods do not know, so they run even while a legacy pod
+  holds the status Lease and tenants' agents can start during step 2. One
+  visible effect: today `ssl_expire_time_seconds` comes from the status
+  leader only (5.5), so while a control plane replica holds the status
+  Lease in step 2, no legacy pod exports it. It comes back from every data
+  plane pod in step 3; the release notes say so.
 
 Steps:
 
@@ -2154,15 +2205,20 @@ before any snapshot exists. Two things prevent it:
 
 During step 2 the legacy pods can still read the new PKI Secrets with
 today's `secrets` `list` (as they can read every Secret today), though not
-write them. The release notes recommend one agent CA rotation after step 3
-(`controlPlane.agentTLS.rotateOnce=true`, run by the bootstrap Job).
+write them. The release notes recommend one agent CA rotation after step 3.
+Rotation is the leader's action, not the bootstrap Job's (the Job never
+overwrites and has only `create`/`get`): setting
+`controlPlane.agentTLS.rotationID` to a new value passes
+`--agent-ca-rotation-id` to the control plane, and the control plane leader
+rotates both CAs once, with the overlap of 4.5, when that value differs from
+the one it recorded in an annotation of `ingress-nginx-control-plane-pki`.
 
 **Static manifests.** `deploy/static/provider/*` are generated from the chart
 (`hack/generate-deploy-scripts.sh`). Each provider gains a `split/`
 directory with two files that map to steps 2 and 3: `control-plane.yaml`
 (bootstrap Job as a plain Job, control plane, validator, RBAC) and
-`data-plane.yaml` (the data plane Deployment, its ServiceAccount, the agent
-TLS Secret and Role, the webhook Service change). They are applied in that
+`data-plane.yaml` (the data plane Deployment, its ServiceAccount, the Role
+on `ingress-nginx-agent-tls`, the webhook Service change). They are applied in that
 order, with the same wait in between.
 
 **DaemonSet installs** (`controller.kind=DaemonSet`) roll node by node with
