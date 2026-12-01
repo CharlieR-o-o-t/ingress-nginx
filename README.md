@@ -1,11 +1,41 @@
 # Maintained fork
 
+## Versions
+
+| Component | Version |
+|---|---|
+| NGINX (core) | [1.31.9](https://nginx.org/en/CHANGES) (mainline) |
+| OpenResty patch set | [v1.31.9.1](https://github.com/openresty/openresty/tree/v1.31.9.1/patches/nginx/1.31.9) |
+| OpenSSL | 3.5.9 |
+| lua-nginx-module | [v0.10.32rc8](https://github.com/openresty/lua-nginx-module/releases/tag/v0.10.32rc8) |
+| stream-lua-nginx-module | [v0.0.20rc4](https://github.com/openresty/stream-lua-nginx-module/releases/tag/v0.0.20rc4) |
+| LuaJIT (OpenResty) | [v2.1-20261117](https://github.com/openresty/luajit2/releases/tag/v2.1-20261117) |
+| njs | [1.0.2](https://github.com/nginx/njs/releases/tag/1.0.2) |
+| ModSecurity-nginx / libmodsecurity | v1.0.4 / v3.0.14 |
+| OWASP CRS | v4.22.0 |
+| Controller | v1.15.1 (upstream base) |
+
+The NGINX base image (`images/nginx`, tag `v2.3.0`) is built from these versions; the full list is in [images/nginx/rootfs/build.sh](images/nginx/rootfs/build.sh).
+The controller image switches to this base with the next release; until then `NGINX_BASE` still points to the last upstream base (NGINX 1.27.1).
+
+## Artifacts
+
+| Artifact | Location | Status |
+|---|---|---|
+| NGINX base image | [`ghcr.io/charlier-o-o-t/ingress-nginx/nginx:v2.3.0`](https://github.com/users/CharlieR-o-o-t/packages/container/package/ingress-nginx%2Fnginx) | publishing from `main` ([CI run](https://github.com/CharlieR-o-o-t/ingress-nginx/actions/runs/46617234873)) |
+| Controller image | [`ghcr.io/charlier-o-o-t/ingress-nginx/controller`](https://github.com/users/CharlieR-o-o-t/packages/container/package/ingress-nginx%2Fcontroller) | first release pending |
+| Controller image (chroot) | [`ghcr.io/charlier-o-o-t/ingress-nginx/controller-chroot`](https://github.com/users/CharlieR-o-o-t/packages/container/package/ingress-nginx%2Fcontroller-chroot) | first release pending |
+| Helm chart | `oci://ghcr.io/charlier-o-o-t/charts/ingress-nginx` ([package](https://github.com/users/CharlieR-o-o-t/packages/container/package/charts%2Fingress-nginx)) | first release pending |
+| Source releases | [GitHub releases](https://github.com/CharlieR-o-o-t/ingress-nginx/releases) | |
+
+## About
+
 The upstream [kubernetes/ingress-nginx](https://github.com/kubernetes/ingress-nginx) project was retired in March 2026.
 Many clusters still depend on ingress-nginx and cannot move off it quickly, so I decided to keep maintaining it here:
 
 * security fixes and a current NGINX release;
 * a control plane / data plane split, so that the NGINX pods no longer hold Kubernetes API credentials;
-* container images published to `ghcr.io/charlier-o-o-t` (work in progress).
+* container images and the Helm chart published to `ghcr.io/charlier-o-o-t` (see [Artifacts](#artifacts)).
 
 Issues and pull requests are welcome in this repository. The sections below are the upstream README as of its last release (v1.15.1).
 
