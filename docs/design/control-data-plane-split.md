@@ -1,0 +1,1675 @@
+# Control plane / data plane split
+
+Status: proposal. Implementation PRs reference this document; they may change
+it when the code says otherwise.
+
+Reading time: about 40 minutes. Sections 3, 4 and 7 hold the decisions;
+section 10 is the PR plan; section 12 lists what the owner still has to decide.
+
+## Summary
+
+Today a single pod runs the controller (Kubernetes informers, model, template,
+admission webhook, leader election, status) and NGINX with its Lua code. Both
+use one ServiceAccount, and its token can read Secrets in every namespace.
+Code execution in NGINX gives an attacker that token.
+
+This proposal splits the binary into two parts:
+
+- The **control plane** keeps every Kubernetes API credential and all the logic
+  that needs the API. It runs in a platform namespace and serves many data
+  planes.
+- The **data plane** runs NGINX, Lua and a small Go **agent**. It holds no
+  Kubernetes API token. It receives over gRPC with mTLS the configuration of
+  its own IngressController, and nothing else.
+
+The user-facing API does not change: Ingress, annotations, ConfigMap keys and
+IngressClass stay as they are.
+
+What the agent writes to disk and posts to Lua must stay byte-for-byte what
+the controller produces today. The golden tests in
+`internal/ingress/controller/testdata/golden/` prove it. The pending specs in
+`test/e2e/security/split_plane.go` define the security contract and are
+enabled by the split.
+
+## Terms
+
+- **IngressController** is one logical ingress-nginx instance. It has one
+  controller class and IngressClass, one controller ConfigMap, optional TCP/UDP
+  ConfigMaps, a default certificate and default backend, a publish Service and
+  a namespace scope. Today it equals one controller Deployment configured by
+  flags. The repo has no object with this name. Section 3.4 defines where its
+  settings live after the split.
+- **Data plane (DP)** is the pods that serve the traffic of one
+  IngressController, each running NGINX and the agent. All of them run under
+  one ServiceAccount, which is the IngressController's identity.
+- **Control plane (CP)** is the pods that watch the API and produce
+  configuration for every registered IngressController.
+- **Validator** is the agent binary in a role that only runs `nginx -t` on
+  behalf of the admission webhook (section 7).
+- **Snapshot** is the full desired state of one IngressController's data
+  plane: `nginx.conf`, files and Lua bodies (section 4).
+
+## 1. Problem and threat model
+
+### 1.1 What an attacker in NGINX gets today
+
+Any of these gives an attacker code execution as the NGINX user inside the
+controller pod:
+
+- snippet annotations or ConfigMap snippets, where they are allowed;
+- an IngressNightmare-class bug, where the configuration fed to `nginx -t` or
+  to a reload loads attacker-chosen code;
+- a bug in NGINX, a third-party module or the Lua stack;
+- a file the attacker controls and NGINX includes.
+
+With that access the attacker gets:
+
+1. **The controller's ServiceAccount token**, mounted at
+   `/var/run/secrets/kubernetes.io/serviceaccount/token`. With the chart's
+   ClusterRole (`charts/ingress-nginx/templates/clusterrole.yaml`) it can:
+   - `list`/`watch` Secrets, ConfigMaps, Pods, Endpoints, Nodes and Namespaces
+     cluster-wide;
+   - `get`/`list`/`watch` Services, Ingresses and IngressClasses;
+   - `update` `ingresses/status`;
+   - `create`/`patch` Events.
+   The namespaced Role adds Leases. Reading every Secret in the cluster is the
+   main loss.
+2. **The pod environment**: flags, environment variables and the
+   `--maxmind-license-key` value.
+3. **Every file the controller wrote**: the TLS keys of every IngressController
+   tenant the controller serves, CA bundles, htpasswd files, the session ticket
+   key (`/etc/ingress-controller/tickets.key`) and the dhparam file.
+4. **The controller process**: the attacker can replace `/etc/nginx/nginx.conf`
+   or call the Lua endpoints on `127.0.0.1:10246`, which the controller would
+   then reload.
+
+Narrowing RBAC does not remove item 1 (section 11). Namespaces appear
+dynamically, so the controller needs cluster-wide watches.
+`--watch-namespace-selector` still leaves a cluster-scoped token next to NGINX,
+because Namespace and IngressClass reads are cluster-scoped. In a namespaced
+install the token still reads every Secret of that namespace, not only the
+ones Ingresses reference.
+
+### 1.2 What the attacker must not get after the split
+
+With code execution anywhere in a data plane pod (NGINX, Lua, the agent, the
+validator) the attacker gets at most:
+
+- the configuration of **that pod's IngressController**: its `nginx.conf`,
+  the Secret material its own Ingresses reference (TLS keys, CA, CRL, auth
+  files), its Lua bodies and its TCP/UDP endpoints;
+- the agent's mTLS client certificate and its projected token. That token has
+  the audience `ingress-nginx-control-plane.<cp-namespace>.svc`, so the
+  Kubernetes API server refuses it. Presenting it to the control plane yields
+  the same configuration the attacker already holds;
+- the pod's own network identity (unchanged; NetworkPolicy is the tool there).
+
+The attacker must not get:
+
+- any token the Kubernetes API server accepts (spec 1 in `split_plane.go`);
+- any other IngressController's configuration or Secret material (spec 2);
+- a way to make the control plane run NGINX, `nginx -t` or Lua next to the API
+  token (spec 3: no container of the control plane pod can run nginx);
+- Secrets that no Ingress of their IngressController references, even in the
+  same namespace.
+
+### 1.3 Out of scope
+
+- **A compromised control plane.** It holds the API credentials by design.
+  This proposal keeps it small (no nginx, no Lua, no shell in its image) and
+  feeds it only Kubernetes objects, but does not defend against its
+  compromise.
+- **Attacks on the traffic of the compromised IngressController itself.** An
+  attacker who owns the NGINX of tenant A can read and change tenant A's
+  traffic. The split limits the blast radius to A.
+- **Lateral movement over the pod network** from a data plane pod. NetworkPolicy
+  handles that, and the chart ships one (section 8).
+- **Denial of service against the control plane by a registered agent.**
+  Rate limits are listed in section 4.8 but are not a security boundary.
+- **Node-level escapes.**
+
+## 2. Goals and non-goals
+
+### Goals
+
+- G1. No Kubernetes API token in any container of a data plane or validator
+  pod. `automountServiceAccountToken: false` is set explicitly. The only
+  token is one projected token with the control plane audience (spec 1).
+- G2. One control plane serves many IngressControllers in different
+  namespaces. Each agent receives only its own IngressController's
+  configuration (spec 2).
+- G3. The user API is unchanged: Ingress, annotations, ConfigMap keys,
+  IngressClass and controller class. Flags keep their meaning where they
+  still apply (section 8).
+- G4. The golden artefacts stay identical: `nginx.conf`, `cfg.json`, Lua POST
+  bodies, the stream payload, `nginx` calls and written files (section 9).
+- G5. Reloads and dynamic updates are not slower than today, and their number
+  does not change. An endpoints-only change still means one
+  `POST /configuration/backends` with no `nginx -t` and no reload.
+- G6. The admission webhook can run `nginx -t` again, which it cannot today
+  (section 7), without running it next to the API token (spec 3).
+- G7. A data plane keeps serving its last configuration while the control
+  plane is down.
+- G8. Every step is reviewable on its own and keeps CI green (section 10).
+
+### Non-goals
+
+- New CRDs in the first version. Section 3.4 explains why, and section 12
+  keeps it as an open question.
+- A provisioner. The control plane does not create Deployments, Services or
+  ServiceAccounts for data planes; the chart or the platform's tooling does.
+  This keeps the control plane's RBAC read-mostly.
+- Changing the Lua dynamic configuration protocol (full-body POSTs) or the
+  template. Both are kept on purpose; a later change can add per-backend
+  deltas.
+- Gateway API.
+- Defending against a compromised control plane (1.3).
+
+## 3. Architecture
+
+### 3.1 Components
+
+```mermaid
+flowchart LR
+  subgraph platform["platform namespace"]
+    CP["control plane pods<br/>(store, model, template,<br/>admission webhook, status,<br/>leader election)<br/>API token: yes, nginx: no"]
+    VAL["validator pods<br/>(agent in validator role + nginx -t)<br/>API token: no"]
+    SVC[["Service ingress-nginx-control-plane<br/>gRPC :8443 (mTLS)"]]
+    WH[["webhook Service :443"]]
+  end
+  subgraph tenantA["namespace team-a"]
+    DPA["data plane pods (IngressController team-a)<br/>agent + nginx + Lua<br/>API token: no"]
+    LBA[["LoadBalancer Service"]]
+  end
+  subgraph tenantB["namespace team-b"]
+    DPB["data plane pods (IngressController team-b)"]
+  end
+  API[("kube-apiserver")]
+  CP -- "list/watch, TokenReview,<br/>status, events" --> API
+  API -- "AdmissionReview" --> WH --> CP
+  DPA -- "Connect (agent dials out)" --> SVC --> CP
+  DPB -- "Connect" --> SVC
+  VAL -- "Connect (validator role)" --> SVC
+  LBA --> DPA
+```
+
+Agents and validators always dial the control plane. The control plane never
+dials pods, so it needs no egress into tenant namespaces. NetworkPolicy then
+only has to allow data plane egress to one Service port.
+
+### 3.2 Which code goes where
+
+| Package / file | Today | Control plane | Data plane agent |
+| --- | --- | --- | --- |
+| `internal/ingress/controller/store` (informers, `syncIngress`, annotation parsing, `syncSecret`) | controller | yes | no |
+| `internal/ingress/annotations/...` | controller | yes | no |
+| `internal/ingress/controller/controller.go` (`getConfiguration`, `syncIngress`, `CheckIngress`) | controller | yes | no |
+| `internal/ingress/controller/template` (`nginx.tmpl` rendering) | controller | yes | no |
+| `nginx.go` `generateTemplate`, `createLuaConfig`, `createOpentelemetryCfg`, the bodies built in `configureBackends`/`configureCertificates`/`updateStreamConfiguration` | controller | yes (builds bytes) | no |
+| `nginx.go` `testTemplate`, `OnUpdate` file write + `nginx -s reload`, `Start`/`Stop`/`start` (process), `awaitWorkersReload` | controller | no | yes |
+| `nginx.go` the HTTP POSTs to `127.0.0.1:10246` and the TCP send to `:10247` | controller | no | yes |
+| `nginx.go` `setupSSLProxy` + `internal/ingress/controller/tcpproxy` (SSL passthrough listener on :443) | controller | no | yes (data path) |
+| `internal/ingress/status`, `setupLeaderElection` (`status.go`) | controller | yes | no |
+| `internal/admission/controller` (webhook server) | controller | yes | no |
+| `internal/ingress/metric/collectors/socket.go` (Lua monitor socket `/tmp/nginx/prometheus-nginx.socket`) | controller | no | yes |
+| `collectors/nginx_status.go`, `collectors/process.go` | controller | no | yes |
+| `collectors/controller.go` reload/config metrics | controller | split (see 5.5) | split |
+| `collectors/admission.go` | controller | yes | no |
+| `internal/nginx/maxmind.go` (GeoIP download) | controller (`pkg/flags/flags.go` ~:406) | no | yes, optional (6.4) |
+| `internal/net/ssl` PEM/CA/CRL/dhparam handling | controller writes files | builds file content | writes files |
+| `internal/ingress/annotations/auth` htpasswd (`dumpSecretAuthFile` ~:247) | written while parsing | builds file content | writes files |
+| `checker.go` healthz (`/proc` + `/is-dynamic-lb-initialized`) | controller | own healthz | yes |
+| `cmd/nginx/logger.go` (chroot syslog relay) | controller | no | yes |
+| `rootfs/etc/nginx/template/nginx.tmpl` | image | image | no (not needed) |
+| `rootfs/etc/nginx/lua/` | image | no | image |
+
+`cmd/dataplane/main.go` is a stub left over from an earlier upstream attempt
+(upstream PR 8829). It still calls `controller.NewNGINXController`, which needs an API
+client, and nothing builds it. It becomes the agent's entry point (PR 6).
+
+### 3.3 Process, pod and container layout
+
+**Control plane pod**: one container, `controller`. The image is distroless
+and holds the static Go binary plus `nginx.tmpl`: no shell, no nginx, no Lua.
+That satisfies spec 3 by construction and closes the "renamed binary" gap
+(9.3). It mounts the API token (normal automount), the agent-server TLS
+Secret and the webhook TLS Secret. Two or more replicas, with a PDB.
+
+**Data plane pod**: one container, `controller`. The name is kept so existing
+probes, `kubectl logs` habits, dashboards and e2e accessors keep working. In
+it, the agent is the entrypoint, under `dumb-init` as today, and starts NGINX
+as a child process in its own process group, as
+`NGINXController.Start`/`start` do today (`nginx.go` ~:306, ~:433).
+
+Why not a separate agent sidecar? The agent must run `nginx -t`, so it needs
+the nginx binary, the modules and the Lua tree anyway. It must signal the
+master (`nginx -s reload` reads the pid file), and it must read the Lua
+monitor socket and `/proc` for the process collector. A sidecar would need
+`shareProcessNamespace` and shared `emptyDir`s for `/etc/nginx`,
+`/etc/ingress-controller` and `/tmp/nginx`. With one uid, code in NGINX could
+still reach the sidecar's files through `/proc/<pid>/root`, so a sidecar adds
+moving parts without adding isolation. Possible later hardening, not part of
+this proposal: run the agent and the NGINX workers under different uids and
+make the token and client key readable only by the agent.
+
+Pod spec of the data plane:
+
+- `automountServiceAccountToken: false` on the pod;
+- one projected volume with a single `serviceAccountToken` source: audience
+  `ingress-nginx-control-plane.<cp-namespace>.svc`, `expirationSeconds: 3600`,
+  mounted read-only at `/var/run/secrets/ingress-nginx/agent`. This is the
+  "exactly one projected token for the agent audience" that spec 1 counts;
+- the agent client TLS Secret, mounted at `/var/run/secrets/ingress-nginx/tls`;
+- `emptyDir`s for the paths the agent writes: `/etc/ingress-controller/{ssl,auth,telemetry}`,
+  `/tmp/nginx`, and `/etc/nginx/nginx.conf` plus `/etc/nginx/lua/cfg.json`
+  through a writable overlay directory. The exact volume layout is decided in
+  PR 7. The image already chowns these directories (`rootfs/Dockerfile`);
+- a ServiceAccount without any Role or RoleBinding.
+
+**Validator pod**: the same image and pod spec as a data plane pod, with the
+agent started in `--role=validator`. It serves no traffic: no Service selects
+it for ports 80/443, and NGINX is only started as `nginx -t`.
+
+### 3.4 Binding a data plane to its IngressController
+
+The control plane needs, for every IngressController:
+
+- its identity (ServiceAccount namespace and name);
+- its class settings: today's `ingressclass.Configuration`, i.e.
+  `--controller-class`, `--ingress-class`, `--watch-ingress-without-class`,
+  `--ingress-class-by-name`;
+- its controller ConfigMap and its TCP/UDP ConfigMaps;
+- `--default-ssl-certificate`, `--default-backend-service` and
+  `--publish-service` / `--publish-status-address`;
+- its namespace scope (`--watch-namespace` / `--watch-namespace-selector`);
+- its listen ports, `--enable-ssl-passthrough`, `--maxmind-edition-ids` and
+  `--enable-metrics`.
+
+Today these are flags of one process. After the split they become entries of a
+**data plane registry** read by the control plane:
+
+```yaml
+# ConfigMap ingress-nginx-data-planes in the control plane namespace, key registry.yaml
+apiVersion: ingress-nginx.k8s.io/registry/v1   # file format version, not an API resource
+ingressControllers:
+  - name: team-a
+    identity:
+      serviceAccount: team-a/ingress-nginx      # namespace/name; namespace + SA name is the identity
+    class:
+      controller: example.com/ingress-nginx-team-a
+      ingressClass: team-a                       # --ingress-class
+      watchWithoutClass: false
+      byName: false
+    scope:
+      namespaces: [team-a]                       # and/or
+      namespaceSelector: "tenant=team-a"
+    configMap: team-a/ingress-nginx-controller
+    tcpServices: team-a/tcp-services             # optional
+    udpServices: ""                              # optional
+    defaultSSLCertificate: team-a/wildcard-tls   # optional; may be outside scope only here
+    defaultBackendService: ""                    # optional
+    publishService: team-a/ingress-nginx-controller
+    listenPorts: {http: 80, https: 443, default: 8181, sslProxy: 442, health: 10254}
+    sslPassthrough: false
+    metrics: true
+    maxmindEditionIDs: []
+    validators: default                          # name of a validator pool (section 7)
+validatorPools:
+  - name: default
+    serviceAccounts: [ingress-nginx/ingress-nginx-validator]
+```
+
+Rules:
+
+- Only the platform administrator writes the registry. It lives in the control
+  plane namespace, which tenants cannot write. Nothing the agent sends (its
+  hello, labels, pod annotations) can add an entry or widen a scope.
+- An identity maps to at most one IngressController, and a controller class
+  value to at most one IngressController. The control plane rejects a registry
+  that breaks either rule and keeps the previous one, with an event and a
+  metric.
+- **Single IngressController installs** (what the upstream chart does today)
+  need no registry. The control plane builds one implicit entry from today's
+  flags, and the data plane's ServiceAccount comes from a new flag,
+  `--data-plane-service-account` (namespace/name; the chart sets it). Every
+  flag in the list above keeps its meaning.
+- Each entry is reloaded on change. Removing an entry closes that identity's
+  streams. Its data plane keeps serving its last configuration but gets no
+  updates.
+
+Why not a CRD? A registry ConfigMap is enough to ship and prove the split,
+adds no API that would need versioning, and maps one-to-one onto the existing
+flags. A CRD (`IngressController`, cluster-scoped) is the natural next step if
+tenants should see their own status there. That is open question 1.
+
+Why not `IngressClass.spec.parameters`? Parameters may point to a namespaced
+object, and the IngressClass is admin-owned, but the referenced object would
+live in the tenant namespace. The tenant could then edit their own scope. The
+identity and scope must be authored where tenants cannot write.
+
+### 3.5 Control plane internals: one pipeline per IngressController
+
+`store.New` (`store.go` ~:250) is single-instance. It takes one
+`ingressclass.Configuration`, one ConfigMap, one namespace and one namespace
+selector, builds its own informer factories (~:318-362), parses annotations
+against its one backend configuration and filters by class at event time
+(~:400-560). Several package globals are per-process: `cfgPath`, `luaCfgPath`,
+`file.DefaultSSLDirectory`, `auth.AuthDirectory`, `nginx.StatusPort`,
+`nginx.StreamPort` and `k8s.IngressPodDetails`.
+
+The control plane keeps the parsing semantics by running **one
+store/model/render pipeline per IngressController**:
+
+- **Shared informer caches.** One cache each for Ingress, IngressClass,
+  Service, EndpointSlice, Secret, ConfigMap and Namespace, scoped to the
+  union of all entries' scopes (cluster-wide if any entry uses a selector).
+  Raw objects are cached once.
+- **A per-IngressController view** implementing `store.Storer`. It holds its
+  own `ingressclass.Configuration`, controller ConfigMap (`backendConfig`),
+  namespace filter, parsed-annotation cache, SSL store and secret-to-ingress
+  map, and registers its own event handlers on the shared informers. In
+  practice it is today's `k8sStore` with its informer construction lifted
+  out.
+- **A per-IngressController sync queue** with its own rate limiter
+  (`--sync-rate-limit`), its own `runningConfig` and its own last rendered
+  snapshot.
+- **Per-IngressController values in place of globals:** the pod details for
+  events and status, the fake certificate (3.7) and the host facts (3.6).
+
+Memory: the raw objects are cached once, so N IngressControllers cost one
+copy of the cluster objects plus N parsed views, instead of N copies of both.
+This is an expectation, not a measurement; PR 10 measures it.
+
+The refactor of `store.New` is the riskiest change in the plan. It therefore
+comes after the single-IngressController split works end to end (section 10,
+PR 10). Until then the control plane runs exactly one view, today's store
+unchanged.
+
+### 3.6 Host facts
+
+Rendering today reads facts about the host it runs on, and the golden README
+pins them because of that:
+
+| Fact | Where it is read today |
+| --- | --- |
+| CPU count (cgroup-aware) for `worker-processes` | `config.go` ~:844, `template/configmap.go` ~:403 via `pkg/util/runtime.NumCPU` |
+| `RLIMIT_NOFILE` for `max-worker-open-files` | `rlimitMaxNumFiles` (`util.go` ~:90), used in `generateTemplate` ~:540 |
+| `net.core.somaxconn` for `backlog=` | `sysctlSomaxconn` (`util.go` ~:79) |
+| IPv6 support | `ing_net.IsIPv6Enabled()` in `NewNGINXController` |
+| resolvers | `dns.GetSystemNameServers()` (`/etc/resolv.conf`) in `NewNGINXController` |
+| chroot | `os.Stat("/chroot")` in `cmd/nginx/main.go` ~:152 |
+| Lua status/stream ports | `nginx.StatusPort`, `nginx.StreamPort` (flags `--status-port`, `--stream-port`) |
+| `getenv` template function | `template.go` funcMap: `os.Getenv` of the rendering process |
+
+After the split, the control plane runs elsewhere, so each fact is reported by
+the agent in its `Hello` (4.3). The control plane treats facts as untrusted
+input. It validates ranges, parses IPs and caps lengths, and uses them only to
+render that agent's own IngressController. A lying agent can only break its
+own configuration.
+
+Pods of one data plane normally report the same facts. The control plane
+renders once per distinct fact set (render key = IngressController + facts
+hash) and sends each agent the rendering for its facts. Usually there is one.
+
+`getenv`: the stock template does not call it, but custom templates may. In
+split mode the function reads from an allowlisted map the agent reports
+(`POD_NAME`, `POD_NAMESPACE` and variables named by `--template-env`), never
+from the control plane's environment. That environment holds nothing secret,
+but reading it would be wrong.
+
+### 3.7 The fake certificate
+
+`ssl.GetFakeSSLCert` (`ssl.go` ~:379) generates a new key on every start. With
+several control plane replicas, each would render different PEM bytes into
+`default-fake-certificate.pem` and into the servers body. An agent that
+reconnects to another replica would then see a changed file and body without
+any change in the cluster.
+
+Decision: the control plane leader creates the fake certificate once and keeps
+it in a Secret in its own namespace (`ingress-nginx-fake-certificate`;
+`--fake-certificate-secret` overrides the name). Every replica reads the same
+Secret. The golden tests already use a static fake certificate
+(`testdata/golden/certs/fake.*`), so nothing changes there.
+
+### 3.8 Deployment topologies
+
+**A. Single IngressController** (the upstream chart today). Namespace
+`ingress-nginx` holds:
+
+- a control plane Deployment with ClusterRole and Service
+  `ingress-nginx-control-plane`;
+- a data plane Deployment or DaemonSet named and labelled as today's
+  controller, so the LoadBalancer Service selector does not change;
+- the validator Deployment;
+- the IngressClass `nginx`.
+
+The registry is implicit (flags).
+
+**B. Many IngressControllers, one control plane.**
+
+- The platform namespace holds the control plane, the shared validator pool
+  (or none, see section 7) and the registry.
+- Each tenant namespace holds a data plane Deployment, its LoadBalancer
+  Service, a ServiceAccount without RBAC, the controller ConfigMap and the
+  agent TLS Secret (4.5).
+- The platform administrator creates each tenant's IngressClass, with
+  `spec.controller` set to the tenant's controller class, and its registry
+  entry.
+- A tenant's Ingresses name their IngressClass as today.
+
+**C. Mixed.** One registry entry serves the "shared" IngressClass from the
+platform namespace; tenant entries serve their own classes.
+
+### 3.9 Leader election and high availability
+
+**Control plane.**
+
+- **Every replica** serves gRPC and the admission webhook. Both are computed
+  from the replica's own informer caches, the way two controller replicas
+  each sync today.
+- **One leader**, elected with a Lease in the control plane namespace
+  (`--election-id`), does the cluster-wide singletons:
+  - Ingress status updates for every IngressController (the status syncer
+    from `internal/ingress/status`, one per entry);
+  - creating the fake certificate and the agent TLS material;
+  - the `OnStartedLeading` metrics.
+- Today each controller instance elects its own leader. One Lease for all
+  entries replaces that: status writes are cheap, and one writer per Ingress
+  avoids two replicas fighting over it.
+
+**Status addresses.** Today, without `--publish-service`, `runningAddresses`
+(`status.go` ~:183) lists the controller's own pods by the labels of
+`k8s.IngressPodDetails`. The control plane does the same per
+IngressController: it lists the data plane pods in the entry's namespace by
+the labels of the pods it has authenticated (4.4), and needs `pods` `list` in
+those namespaces. `--update-status-on-shutdown` is handled when the last
+authenticated pod of an entry goes away.
+
+**Data plane.** Pods are independent: each holds a stream to some control
+plane replica, chosen by the Service. Any number of replicas, HPA and
+DaemonSet work as today.
+
+**Control plane down** (G7):
+
+- A running data plane pod keeps NGINX and its last applied configuration
+  and stays Ready. The agent retries with exponential backoff and jitter
+  (1 s to 30 s).
+- Endpoint changes are not propagated during the outage. Upstreams can go
+  stale, and the Lua balancer's `proxy_next_upstream` handling masks some of
+  that. Today a controller crash restarts the container, and NGINX with it;
+  after the split, NGINX survives a control plane outage, so availability
+  improves.
+- A new or restarted data plane pod has no configuration and stays not Ready
+  until it has applied its first snapshot. That is the safe choice: it
+  receives no traffic. The agent does not persist snapshots beyond the pod's
+  `emptyDir`, so Secret material does not outlive the pod.
+- If only the agent process restarts (NGINX keeps running), the agent
+  rebuilds its applied state from the files on disk and resends all Lua
+  bodies (4.6).
+
+## 4. Protocol
+
+### 4.1 Shape
+
+There is one gRPC service. The agent opens one bidirectional stream per process
+and fetches large blobs separately. The design borrows from NGF and nginx-agent
+v3 (overview of files with hashes, chunked fetch, the agent dials the control
+plane, a status reply per apply). It differs from NGF in one way: the dynamic
+configuration is ingress-nginx's own Lua bodies, not an NGINX Plus API.
+
+```proto
+syntax = "proto3";
+package ingress_nginx.dataplane.v1;   // pkg/apis/dataplane/v1 (new)
+
+service ControlPlane {
+  // One long-lived stream per agent process. The first AgentMessage is Hello.
+  rpc Connect(stream AgentMessage) returns (stream ControlMessage);
+  // Content of blobs the agent does not hold yet, by sha256, in chunks.
+  rpc GetBlobs(GetBlobsRequest) returns (stream BlobChunk);
+}
+
+message AgentMessage {
+  oneof msg {
+    Hello hello = 1;
+    ApplyResult apply_result = 2;
+    ValidateResult validate_result = 3;
+  }
+}
+
+message Hello {
+  uint32 protocol_version = 1;      // major; the control plane refuses unknown majors
+  string agent_version = 2;         // build version of the data plane image
+  Role role = 3;                    // AGENT or VALIDATOR
+  HostFacts facts = 4;
+  AppliedState applied = 5;         // what this pod holds now (empty on a fresh pod)
+}
+
+message HostFacts {
+  int32 num_cpu = 1;
+  int64 rlimit_nofile = 2;
+  int32 somaxconn = 3;
+  bool ipv6 = 4;
+  repeated string nameservers = 5;
+  bool chroot = 6;
+  int32 status_port = 7;            // Lua status/configuration port (10246)
+  int32 stream_port = 8;            // Lua stream configuration port (10247)
+  map<string, string> template_env = 9;
+}
+
+message AppliedState {
+  string snapshot_id = 1;
+  string reload_key = 2;
+  bytes backends_sha256 = 3;
+  bytes servers_sha256 = 4;
+  bytes stream_sha256 = 5;
+  bool nginx_running = 6;
+}
+
+message ControlMessage {
+  oneof msg {
+    Snapshot snapshot = 1;
+    ValidateRequest validate = 2;
+  }
+}
+
+message Blob {
+  bytes sha256 = 1;
+  uint64 size = 2;
+  bytes inline = 3;                 // set when size <= inline limit (default 256 KiB)
+}
+
+message File {
+  string path = 1;                  // absolute, under an allowlisted root
+  uint32 mode = 2;                  // as the controller sets it today (0600 / 0644)
+  Blob content = 3;
+  bool secret = 4;                  // derived from a Secret: replaced by placeholders for validators
+}
+
+message Snapshot {
+  string id = 1;                    // sha256 over all fields below
+  string reload_key = 2;            // see 4.6
+  Blob nginx_conf = 3;              // /etc/nginx/nginx.conf
+  repeated File files = 4;          // cfg.json, opentelemetry.toml, PEMs, CA, CRL, auth, tickets.key, dhparam
+  Blob lua_backends = 5;            // body of POST /configuration/backends
+  Blob lua_servers = 6;             // body of POST /configuration/servers
+  Blob stream = 7;                  // JSON sent to the stream socket; the agent appends "\r\n"
+  Runtime runtime = 8;
+  Metadata metadata = 9;
+  repeated PassthroughBackend passthrough = 10;
+}
+
+message Runtime {
+  ListenPorts listen_ports = 1;
+  bool ssl_passthrough = 2;
+  bool use_proxy_protocol = 3;          // for the passthrough listener
+  google.protobuf.Duration proxy_protocol_header_timeout = 4;
+  int32 dynamic_configuration_retries = 5;
+  bool worker_serial_reloads = 6;
+  string expected_worker_processes = 7;
+}
+
+message Metadata {
+  string ingress_controller = 1;        // registry name
+  string controller_class = 2;          // metric label controller_class
+  repeated string hosts = 3;            // SetHosts
+  repeated string ingresses = 4;        // namespace/name, for RemoveMetrics
+  string configuration_checksum = 5;    // ConfigSuccess(hash)
+}
+
+message ApplyResult {
+  string snapshot_id = 1;
+  enum Phase { APPLIED = 0; NGINX_TEST_FAILED = 1; RELOAD_FAILED = 2; DYNAMIC_FAILED = 3; BLOB_FAILED = 4; }
+  Phase phase = 2;
+  string error = 3;
+  bytes nginx_output = 4;               // combined output of nginx -t / -s reload, capped (64 KiB)
+  bool reloaded = 5;
+  google.protobuf.Duration duration = 6;
+}
+
+message ValidateRequest {
+  string id = 1;
+  Blob nginx_conf = 2;
+  repeated File files = 3;              // secret files already replaced (section 7)
+  google.protobuf.Duration timeout = 4;
+}
+
+message ValidateResult {
+  string id = 1;
+  bool ok = 2;
+  bytes nginx_output = 3;
+}
+```
+
+PassthroughBackend, ListenPorts, GetBlobsRequest and BlobChunk are obvious
+from `ingress.SSLPassthroughBackend`, `ngx_config.ListenPorts` and NGF's
+`GetFileStream` (`file.go` ~:83). The control plane accepts only the
+`Validate*` messages from a validator and only the `Apply*` messages from an
+agent.
+
+### 4.2 Full snapshot, content by hash
+
+Every snapshot is a **full manifest**: all paths, all hashes and all three Lua
+bodies, by hash. Content travels only for hashes the agent does not hold.
+Small blobs (up to 256 KiB by default) are inlined when the control plane
+knows from `AppliedState` or an earlier ack that the agent lacks them; larger
+or missing ones are fetched with `GetBlobs`.
+
+Consequences:
+
+- There are no deltas to get wrong. A reconnect, an agent restart, a switch
+  to another control plane replica and a brand-new pod all take the same path.
+- The unit of change stays what it is today: the Lua endpoints replace all
+  backends, all servers or all streams at once (`configureDynamically`,
+  `nginx.go` ~:868). An endpoints-only change re-sends the whole backends
+  body, exactly as today's local POST does, but now over the network.
+- gRPC's default 4 MiB message limit does not bound configuration size,
+  because blobs are chunked (1 MiB chunks). A Secret is at most 1 MiB, but
+  the backends body grows with the cluster and can exceed 4 MiB. The control
+  plane enables gzip compression on the stream and on `GetBlobs`.
+- `Snapshot.id` is a content hash, not a counter. Two control plane replicas
+  with the same informer state produce the same id, so a reconnect to another
+  replica is a no-op. Ordering comes from the stream: the agent applies
+  snapshots in the order received and acks each one. If a snapshot arrives
+  while the previous one is still applying, the agent applies only the
+  newest.
+
+### 4.3 Session flow
+
+```mermaid
+sequenceDiagram
+  participant A as agent (data plane pod)
+  participant CP as control plane replica
+  participant K as kube-apiserver
+  A->>CP: TLS 1.3 handshake, client cert signed by agent CA
+  A->>CP: Connect, metadata authorization: Bearer <projected token>
+  CP->>K: TokenReview(token, audiences=[ingress-nginx-control-plane.<ns>.svc])
+  K-->>CP: authenticated, user system:serviceaccount:team-a:ingress-nginx, extra pod-name/pod-uid
+  CP->>K: GET pod team-a/<pod-name> (uid, serviceAccountName, phase)
+  CP->>CP: registry lookup (team-a, ingress-nginx) -> IngressController team-a
+  A->>CP: Hello(protocol, version, role, facts, applied)
+  CP-->>A: Snapshot (manifest; inline blobs the agent lacks)
+  A->>CP: GetBlobs(missing hashes) [if any]
+  A->>A: write files, nginx -t, reload, POST Lua bodies
+  A->>CP: ApplyResult(snapshot id, APPLIED / error, nginx output)
+  Note over CP: later: informer event -> resync team-a -> new Snapshot on every team-a stream
+```
+
+### 4.4 Identity and authorization
+
+These are the same two credentials NGF uses, with the contract pinned in
+`split_plane.go`.
+
+1. **mTLS.** The control plane serves gRPC with
+   `ClientAuth: RequireAndVerifyClientCert` and TLS 1.3 minimum, building the
+   `tls.Config` per connection from files on disk so rotation needs no
+   restart. This is NGF's `buildConfigForClient` (`grpc.go` ~:232, ~:247). The
+   client certificate is **shared by all agents**: it keeps anything that is
+   not an ingress-nginx agent off the endpoint, but identifies nobody. The
+   agent verifies the server certificate against the CA, with server name
+   `ingress-nginx-control-plane.<cp-namespace>.svc`.
+2. **Projected ServiceAccount token.** The audience is exactly
+   `ingress-nginx-control-plane.<cp-namespace>.svc` (`agentTokenAudience` in
+   the spec). The Service name `ingress-nginx-control-plane` is part of the
+   contract. The agent re-reads the token file for every new stream, because
+   the kubelet rotates it.
+
+On a new stream the control plane:
+
+1. Runs a `TokenReview` with `spec.audiences` set to its own audience and
+   requires `status.authenticated` and that audience in `status.audiences`.
+   A token for another control plane (the "wrong audience" case of spec 2)
+   fails here.
+2. Requires the username `system:serviceaccount:<ns>:<name>`.
+3. Requires the bound pod claims `authentication.kubernetes.io/pod-name` and
+   `authentication.kubernetes.io/pod-uid` in `status.user.extra`. It GETs the
+   pod and requires a matching UID, a matching `spec.serviceAccountName` and
+   phase Running, waiting briefly for a pod that is still starting. This is
+   NGF's `validateToken` / `waitForBoundPodIdentity`
+   (`interceptor.go` ~:142-330), with one difference: NGF falls back to "any
+   running pod with this app label" when the claims are missing. This design
+   does not; it answers `Unauthenticated`. Bound pod claims are present on
+   every supported Kubernetes version (since 1.30, assumption to confirm
+   against the support matrix in PR 6).
+4. Looks up (namespace, ServiceAccount) in the registry. With no entry it
+   answers `PermissionDenied`. A validator identity must be listed in a
+   validator pool and gets the validator role only.
+5. Binds the stream to that IngressController. The stream only ever carries
+   snapshots built from that IngressController's view. Section 6 says what
+   that view may contain.
+
+Tokens expire (one hour by default) while streams live longer. The control
+plane reads `exp` from the reviewed token and closes the stream with
+`Unauthenticated` at expiry, plus jitter of up to five minutes. The agent then
+reconnects with the token the kubelet has rotated in the meantime; that is a
+reconnect, not a resync, because the hashes match. The control plane also
+closes the streams of a pod that is deleted (it re-validates every pod on a
+timer) and of a registry entry that is removed.
+
+TokenReview results are cached per token hash until shortly before the
+token's `exp`, so a reconnect storm after a control plane rollout does not
+turn into a TokenReview storm.
+
+### 4.5 Certificates and rotation
+
+The admission webhook keeps its own certificate. The chart still offers
+`kube-webhook-certgen` or cert-manager, so nothing changes for the webhook.
+
+For the agent endpoint, the default is **self-generated**, like the webhook
+today and like NGF's `cmd/gateway/certs.go`:
+
+- On start, the control plane leader ensures the Secret
+  `ingress-nginx-control-plane-tls` in its namespace: a CA, plus a server
+  certificate for `ingress-nginx-control-plane.<ns>.svc` and
+  `ingress-nginx-control-plane.<ns>.svc.cluster.local`.
+- It also ensures the client certificate (one, shared) in the Secret
+  `ingress-nginx-agent-tls` in its own namespace.
+- Leaf certificates last one year and are renewed at two thirds of their
+  lifetime; the CA lasts ten years.
+- CA rotation uses an overlap bundle: the new CA is added to the trust
+  bundles, leaves are re-issued, and the old CA is removed one rotation later.
+
+**Getting the client Secret into tenant namespaces.** NGF copies it per
+Gateway with its provisioner (`buildNginxSecrets`, `objects.go` ~:708). We
+have no provisioner, and a cluster-wide `secrets: create/update` grant would
+widen the control plane's write access to every namespace. Instead:
+
+- The data plane chart pre-creates an empty Secret `ingress-nginx-agent-tls`
+  in its namespace.
+- It also creates a Role allowing `get`/`update` on that one `resourceName`,
+  bound to the control plane's ServiceAccount.
+- The control plane leader fills in that Secret, and refreshes it, for every
+  registry entry. Kubernetes cannot restrict `create` by name, so the chart
+  must create the Secret; `update` it can restrict.
+
+Option: `controlPlane.agentTLS.certManager.enabled`. An Issuer in each
+namespace issues the client certificate, and trust-manager (or the chart)
+distributes the CA bundle. The client certificate only keeps strangers off
+the endpoint (identity is the token), so any client certificate from the
+right CA is acceptable.
+
+The agent and the control plane both reload their TLS files per connection.
+The kubelet refreshes Secret volumes within about a minute, and the agent
+reconnects when its client certificate files change.
+
+### 4.6 Who decides reload versus dynamic update
+
+The rule is today's, in the control plane, per IngressController:
+
+- `syncIngress` (`controller.go` ~:185) compares the new `pcfg` with the
+  IngressController's `runningConfig`. If they are `Equal`, nothing happens.
+  If `IsDynamicConfigurationEnough` (`pkg/util/ingress/ingress.go` ~:117) is
+  false, the control plane re-renders `nginx.conf`, `cfg.json` and
+  `opentelemetry.toml` and sets a new `reload_key`.
+- The Lua bodies are rebuilt whenever backends, L4 endpoints or servers
+  differ, exactly as in `configureDynamically`.
+
+`reload_key` is
+`sha256(clearDynamic(pcfg) ‖ BackendConfigChecksum ‖ template hash ‖ facts hash)`,
+where `clearDynamic` drops what `IsDynamicConfigurationEnough` ignores
+(backends, L4 endpoints, certificates). It is **not** the `# Configuration
+checksum` line. That line (`nginx.tmpl`:10) carries
+`ConfigurationChecksum = hash(pcfg)`, which includes the backends. Two replicas
+rendering the same reload-relevant state at different moments would write
+different checksum lines. If the agent compared `nginx.conf` bytes, it would
+reload after every reconnect to another replica. `reload_key` is
+deterministic across replicas.
+
+On the agent, a snapshot is applied in today's order:
+
+1. Fetch missing blobs and verify every sha256.
+2. Write every file whose hash changed: temp file in the same directory, then
+   `rename`, with the mode from the manifest. These are the files the store
+   writes during parsing today; they are written before `nginx -t`, as now.
+   `cfg.json` and `opentelemetry.toml` are also written before `nginx -t`, as
+   `OnUpdate` does today (`nginx.go` ~:695-705).
+3. If `reload_key` differs from the applied one, or NGINX is not running:
+   1. write `nginx.conf` to `$TMPDIR/nginx/nginx-cfg<random>`, the same
+      pattern as `testTemplate`, so the golden normalisation still applies;
+   2. run `nginx -c <tmp> -t`. On failure: keep the old `nginx.conf`, report
+      `NGINX_TEST_FAILED` with the output, and stop;
+   3. write `/etc/nginx/nginx.conf`, then start NGINX or run
+      `nginx -c /etc/nginx/nginx.conf -s reload`;
+   4. with `worker-serial-reloads`, wait for the worker count by reading
+      `/proc`, not by `/bin/sh -c "pgrep worker | wc -l"` as
+      `awaitWorkersReload` does today (`nginx.go` ~:764).
+4. On the first apply after NGINX started, wait one second, as `syncIngress`
+   does for `isFirstSync`.
+5. POST `/configuration/backends` if its hash changed, send the stream payload
+   followed by `"\r\n"` if its hash changed, and POST `/configuration/servers`
+   if its hash changed, in that order and with today's backoff
+   (`DynamicConfigurationRetries`, factor 1.3).
+6. Update the local metrics (5.5), record the applied state and send
+   `ApplyResult`.
+
+When `nginx -t` or a reload fails, the control plane does what `syncIngress`
+does today: it records the error, increments the reload error count, emits a
+Warning `RELOAD` Event (now on the reporting data plane pod) and does not
+advance that IngressController's `runningConfig`. The next sync re-renders
+and re-sends, so the retry behaviour stays the same.
+
+Agent-side files are managed files: after a successful apply the agent removes
+files under its managed roots that the snapshot no longer lists. Today stale
+PEM and auth files stay on disk until the pod restarts. This is a deliberate
+change: no golden records deletions, and it removes old Secret material
+sooner.
+
+Managed roots (writes elsewhere are refused, as defense in depth):
+
+- `/etc/nginx/nginx.conf` and `/etc/nginx/lua/cfg.json`;
+- `/etc/ingress-controller/ssl`, `/etc/ingress-controller/auth` and
+  `/etc/ingress-controller/telemetry`;
+- `/etc/ingress-controller/tickets.key`;
+- `$TMPDIR/nginx`.
+
+### 4.7 Versioning and skew
+
+- `protocol_version` is a major number. The control plane serves the current
+  and previous major and refuses others with `FailedPrecondition`.
+- The template (control plane image) and the Lua tree and NGINX modules (data
+  plane image) must match. Supported skew: the control plane may be **one
+  minor release newer** than the agents, so the upgrade order is control
+  plane first. A template change that needs new Lua or a new module is gated
+  on `agent_version`. The control plane keeps rendering the old form for older
+  agents during that one-minor window. If gating is not possible, the release
+  notes require same-version upgrades.
+- Any agent version may report `agent_version`. The control plane exposes the
+  versions it sees as a metric, so operators can find laggards.
+
+### 4.8 Limits
+
+These are per stream, with defaults:
+
+- **Snapshots.** The total size has no fixed cap, because blobs are chunked;
+  a warning metric fires above 64 MiB.
+- **`GetBlobs`.** At most 4 concurrent calls per agent; a blob is only served
+  if it belongs to a snapshot sent on that agent's stream.
+- **Validation.** One request at a time per validator.
+- **Re-authentication.** TokenReviews for an identity are rate-limited to 10
+  per second.
+
+## 5. Data plane agent
+
+### 5.1 Responsibilities
+
+The agent's work comes from today's process plus the protocol above:
+
+- start NGINX and supervise it (exit when the master dies, as
+  `process.IsRespawnIfRequired` does today), and shut it down gracefully on
+  SIGTERM (`--shutdown-grace-period`, `--post-shutdown-grace-period`,
+  `nginx -s quit`, waiting for the process);
+- apply snapshots (4.6): atomic writes, `nginx -t`, reload, Lua POSTs on
+  localhost, and the stream socket protocol with its `"\r\n"` terminator;
+- run the SSL passthrough listener (`setupSSLProxy` and `tcpproxy`, today in
+  the controller process) when `runtime.ssl_passthrough` is set. That code
+  handles client traffic, so it belongs in the data plane;
+- run the GeoIP download when configured (6.4), and reload locally when GeoIP
+  files change, as the file watchers in `NewNGINXController` do today;
+- in the chroot image, run the syslog relay (`cmd/nginx/logger.go`) and report
+  `chroot: true`;
+- serve `/healthz` and `/metrics` on the health port (10254 by default,
+  unchanged). Liveness means the NGINX master is alive and
+  `/is-dynamic-lb-initialized` answers 200, as `checker.go` does today.
+  Readiness additionally requires that a snapshot has been applied at least
+  once;
+- report the apply result for every snapshot.
+
+### 5.2 What the agent must not have
+
+- No Kubernetes API client. The agent's Go package must not import
+  `k8s.io/client-go`, and a lint rule (`depguard`) enforces it.
+- No token other than the projected agent token, and no ServiceAccount RBAC.
+- No knowledge of other IngressControllers. Nothing the agent receives names
+  them.
+- No listener reachable from outside the pod other than NGINX's ports, the
+  passthrough listener and the health/metrics port. The Lua configuration
+  ports stay on `127.0.0.1`, as today.
+
+### 5.3 Image
+
+- **Data plane image**: today's controller image (`rootfs/Dockerfile`: NGINX
+  1.31.9 with the OpenResty patch set from `images/nginx`, Lua, modules) with
+  the agent binary in place of `nginx-ingress-controller`. The template is
+  not needed and can be dropped. There is also a chroot variant
+  (`rootfs/Dockerfile-chroot`).
+- **Control plane image**: distroless static, holding only the control plane
+  binary and `nginx.tmpl`.
+- **Shell-less goal.** The control plane image is shell-less from day one.
+  For the data plane image it is a goal, not part of this proposal, because
+  the Alpine base and `dumb-init` are kept. The agent itself must not need a
+  shell: `awaitWorkersReload`'s `sh -c pgrep` moves to `/proc`, and the
+  `diff` exec in `OnUpdate` (`nginx.go` ~:724, used at `-v=2`) moves to the
+  control plane as an in-process Go diff between the last and the new
+  rendering. This keeps the image change open for later.
+
+### 5.4 Process and file layout inside the data plane container
+
+The paths stay those of today, so `nginx.conf` does not change:
+
+```text
+/etc/nginx/nginx.conf             written by the agent (rename)
+/etc/nginx/lua/cfg.json           written by the agent
+/etc/nginx/lua/**/*.lua           image
+/etc/ingress-controller/ssl/      PEM, CA, CRL, dhparam (emptyDir)
+/etc/ingress-controller/auth/     htpasswd / auth-map files (emptyDir)
+/etc/ingress-controller/telemetry opentelemetry.toml (emptyDir)
+/etc/ingress-controller/geoip/    GeoIP databases (volume or download)
+/etc/ingress-controller/tickets.key
+/tmp/nginx/                       pid, nginx -t temp files, prometheus-nginx.socket
+/var/run/secrets/ingress-nginx/agent/token   projected token (read-only)
+/var/run/secrets/ingress-nginx/tls/          agent client cert + CA (read-only)
+```
+
+### 5.5 Metrics
+
+Prometheus keeps scraping the data plane pods on the same port and path, so
+existing ServiceMonitors, dashboards and alerts keep working:
+
+| Metric family | Today | After |
+| --- | --- | --- |
+| Lua monitor socket (`nginx_ingress_controller_requests`, `..._request_duration_seconds`, ...) — `SocketCollector` (`socket.go` ~:103) | controller | agent (the socket is local to NGINX) |
+| `nginx_ingress_controller_nginx_process_*`, stub_status (`process.go`, `nginx_status.go`) | controller | agent |
+| `..._config_last_reload_successful`, `..._config_hash`, `..._success`/`..._errors` (reload counts) | controller | agent (it reloads) |
+| `..._ssl_expire_time_seconds`, `..._ssl_certificate_info` | controller | agent (computed from the servers body it applied) |
+| `..._admission_*` | controller | control plane |
+| `..._leader_election_status` | controller | control plane |
+| orphan ingress metrics | controller | control plane |
+| new: per-IngressController apply status, agents connected, agent versions, TokenReview outcomes, snapshot sizes, validator results | — | control plane, metric prefix `ingress_nginx_control_plane_` |
+
+The labels stay what they are today. `controller_class` comes from
+`Metadata.controller_class`; `controller_namespace` and `controller_pod` come
+from the agent's own pod (Downward API, as today).
+
+`RemoveMetrics(ingresses, certificates)` and `SetHosts` are computed by the
+agent, from the difference between the applied and the new `Metadata`, and
+from the hostnames of the servers body. `--metrics-per-host`,
+`--metrics-per-undefined-host`, `--report-status-classes`, the buckets flags
+and `--exclude-socket-metrics` become agent flags.
+
+The control plane exposes its own `/metrics` on its health port. The chart
+adds a second ServiceMonitor for it.
+
+## 6. Secrets and files
+
+### 6.1 What leaves the control plane
+
+Only material referenced by the IngressController's own view leaves the
+control plane:
+
+- the TLS Secrets of its Ingresses (`tls.crt`/`tls.key`, plus `ca.crt` when
+  present). They appear as PEM files (`StoreSSLCertOnDisk`, `ssl.go` ~:180)
+  and as PEM strings in the servers body (`configureCertificates`);
+- CA and CRL material for `auth-tls-*` and `proxy-ssl-*` (`ConfigureCACert`
+  ~:248, `ConfigureCRL` ~:216);
+- htpasswd and auth-map files for `auth-type: basic|digest`
+  (`dumpSecretAuthFile`, `dumpSecretAuthMap` in `annotations/auth/main.go`);
+- ConfigMap-referenced material: `ssl-dh-param`
+  (`AddOrUpdateDHParam`, `ssl.go` ~:332, read in `generateTemplate` ~:576) and
+  `ssl-session-ticket-key` (`writeSSLSessionTicketKey`, `store.go` ~:1169);
+- `--default-ssl-certificate` and the fake certificate (3.7).
+
+The paths and modes are those of today (`files.txt` in the goldens), so
+`nginx.conf` references them unchanged.
+
+### 6.2 Scope enforcement: never another tenant's material
+
+The control plane resolves Secret references in a view only inside that
+IngressController's scope:
+
+- For **registry entries**, the namespace scope is a hard boundary.
+  - An Ingress outside the scope is not part of the view, whatever class it
+    names.
+  - A Secret reference (TLS `secretName`, `auth-secret`, `auth-tls-secret`,
+    `proxy-ssl-secret`, the ConfigMap keys above) that resolves to a
+    namespace outside the scope is treated as a missing Secret: the location
+    is denied, or the server falls back to the default certificate, as today
+    for a missing Secret. An Event on the Ingress explains why.
+  - `allow-cross-namespace-resources` (`config.go` ~:100, checked in
+    `objectRefAnnotationNsKey`, `store.go` ~:1014, and in the annotation
+    parsers) still works, but only **within** the scope.
+  - The only exceptions are `defaultSSLCertificate` and
+    `defaultBackendService`, which the administrator writes into the entry.
+- Without this rule, tenant A could set `allow-cross-namespace-resources:
+  "true"` in a ConfigMap they control and reference
+  `auth-tls-secret: team-b/tls`, and the control plane would ship team-b's
+  material to A's data plane.
+- For the **implicit single entry** (flags only), the scope is what the flags
+  say (`--watch-namespace` / `--watch-namespace-selector`, cluster-wide by
+  default). Behaviour is unchanged: one IngressController cannot leak to
+  another, because there is no other.
+- The same rule applies to Service references in the TCP/UDP ConfigMaps
+  (`getStreamServices`, `controller.go` ~:467), so other tenants' endpoint
+  IPs stay out of the stream body.
+
+The tests in section 9 check this per blob: a fixture with two
+IngressControllers asserts that no blob of A contains any byte sequence of B's
+Secrets.
+
+### 6.3 htpasswd and auth files
+
+These files are written while annotations are parsed (`auth/main.go` ~:255,
+~:274), and their `FileSHA` (`file.SHA1(passFilePath)`) goes into the
+location config. In the control plane, parsing writes into a per-view
+**file sink** instead of the real filesystem. The sink is an in-memory map
+from path to content and mode, and it serves `SHA1` reads. A local
+implementation keeps today's behaviour for the transitional build (PR 2).
+
+The sink replaces every direct `os.WriteFile` on these paths:
+
+- `ssl.go` ~:183, ~:212, ~:235, ~:253 and the dhparam write;
+- `auth/main.go` ~:255, ~:274;
+- `store.go` ~:1187;
+- `nginx.go` ~:745 (`nginx.conf`), ~:1088 (`opentelemetry.toml`) and ~:1114
+  (`cfg.json`).
+
+The snapshot's `files` list is the sink's content. `files.txt` in the goldens
+is exactly that list.
+
+### 6.4 GeoIP
+
+The control plane needs only the edition list (`--maxmind-edition-ids`) to
+render the `geoip2` directives (`MaxmindEditionFiles`). The databases are
+needed only where NGINX runs. They are large (tens of MB) and not
+tenant-specific, so they are **not** shipped over gRPC. Two supported ways:
+
+- **Volume (recommended for multi-tenant installs).** The databases are
+  mounted at `/etc/ingress-controller/geoip/`, for example from an init
+  container or image volume the platform maintains. No license key reaches
+  tenant pods.
+- **Agent download (compatible with today).** `--maxmind-license-key`,
+  `--maxmind-mirror` and `--maxmind-retries-*` become agent flags with
+  today's behaviour (`DownloadGeoLite2DB`, `maxmind.go` ~:86). The license key
+  then lives in the data plane pod, from a Secret mounted as an environment
+  variable by the chart. Today it is already in the pod next to NGINX, so
+  this is no regression. It is a credential with value outside the cluster,
+  so the documentation recommends the volume.
+
+### 6.5 Sizes
+
+A Secret is at most 1 MiB. The backends and servers bodies grow with the
+number of backends, endpoints and certificates; the servers body carries
+every certificate's PEM. Blob chunking (4.2) removes the 4 MiB message limit.
+Content addressing means a certificate shared by many hosts travels once, and
+a certificate renewal re-sends the servers body and one PEM file.
+
+## 7. Admission webhook and `nginx -t`
+
+### 7.1 Today
+
+`CheckIngress` (`controller.go` ~:331) runs in the controller pod:
+
+1. It parses the candidate Ingress against the store.
+2. It builds the configuration (`getConfiguration`), with only the candidate
+   if `--disable-full-test` is set.
+3. It checks for overlaps.
+4. It renders the template.
+
+**It does not run `nginx -t`.** The call to `testTemplate` is commented out
+(`controller.go` ~:445, "Deactivated to mitigate CVE-2025-1974"). Today's
+webhook is therefore a render-only dry run. The golden README's "Not covered"
+line about `CheckIngress` running `nginx -t` predates that.
+
+Spec 3 in `split_plane.go` expects an Ingress with an invalid
+`configuration-snippet` to be rejected with `[emerg]`, so this section is
+about **re-enabling** `nginx -t` somewhere safe, not about moving it.
+
+### 7.2 What matters for the choice
+
+- **What runs the candidate.** The candidate configuration is
+  attacker-controlled, and it is rendered and tested before anyone has
+  accepted it. IngressNightmare showed that whatever runs `nginx -t` on it
+  can be code-executed. Worse, the webhook endpoint was reachable from the pod
+  network, so an AdmissionReview could be sent directly, without creating
+  anything.
+- **Where it runs.** Two questions:
+  - Which Secret material and which tokens are next to it?
+  - Which live traffic is next to it? A shared network namespace gives access
+    to `127.0.0.1:10246`, i.e. the live Lua configuration endpoints.
+- **Webhook timeout.** The webhook has 10 s by default, and `nginx -t` of a
+  large configuration takes seconds.
+- **Availability.** What happens when the validating side is down.
+- **Testability.** The deferred note from PR #2 asks to pin *where* validation
+  ran, not to prove it by elimination.
+
+### 7.3 Options
+
+| | (a) Validator pool without token | (b) The target data plane's agent | (c) Render-only dry run |
+| --- | --- | --- | --- |
+| Where `nginx -t` runs | dedicated validator pods (data plane image, `--role=validator`) | a serving pod of the Ingress's IngressController | nowhere |
+| API token next to it | none | none | n/a |
+| Secret material next to it | none (placeholders, 7.4) | that tenant's live material | n/a |
+| Live traffic next to it | none | yes: same network namespace, so the live Lua endpoints are reachable | n/a |
+| Blast radius of an `nginx -t` exploit | one validator pod: later candidates it validates (rendered configs, no Secrets) | **the target tenant's live data plane**. With a direct AdmissionReview the attacker chooses the target, so any tenant | n/a |
+| Catches `[emerg]` errors | yes | yes | no |
+| Extra pods | 1-2 per pool | none | none |
+| Down → | fallback (7.5) | admission depends on the tenant's data plane | always available |
+
+(b) is rejected: it turns an admission request into code execution next to
+another tenant's live traffic. (c) is today's state and stays the fallback.
+
+**Decision: (a).**
+
+### 7.4 The validator
+
+- **Deployment.** A Deployment `ingress-nginx-validator` of the data plane
+  image, run as `--role=validator`. The pod spec is that of a data plane pod
+  (no API token, one projected agent token), with no Service on 80/443 and no
+  GeoIP or TLS volumes beyond the agent client certificate.
+- **Connection.** It connects to the control plane like an agent. The
+  registry lists its ServiceAccount in a validator pool, and a validator
+  identity never receives snapshots.
+- **Webhook flow.**
+  1. `CheckIngress` renders as today (`nginx.conf`, `cfg.json`, files) into a
+     throwaway file sink.
+  2. It sends a `ValidateRequest` to one connected validator of the
+     IngressController's pool.
+  3. It waits for `ValidateResult` within the webhook budget (default 8 s,
+     below the 10 s webhook timeout).
+  4. A failing result rejects the Ingress with the `nginx -t` output, which
+     contains `[emerg]`.
+- **Placeholders.** Files flagged `secret` are replaced before sending:
+  - each certificate and key pair becomes a placeholder pair of the same key
+    type, generated once per control plane process;
+  - CA files become a placeholder CA;
+  - CRLs become an empty CRL signed by the placeholder CA;
+  - htpasswd and auth-map files become empty files;
+  - `tickets.key` becomes random bytes of the same length;
+  - dhparam becomes a fixed, well-known group.
+
+  Paths stay the same, so `nginx.conf` is the one that would be applied. The
+  validator never sees Secret material.
+- **Assumption to verify in PR 9:** `nginx -t` with placeholder material
+  rejects and accepts the same configurations as with the real material. It
+  checks parseability and key/certificate match, but not chain or name
+  validity. A configuration that fails only with the real material would pass
+  admission and then fail the agent's own `nginx -t`. That is safe: the agent
+  keeps the old configuration and reports the error, as today's reload path
+  does.
+- **One validation at a time per pod.** The configuration uses absolute
+  paths (`/etc/ingress-controller/ssl/...`, `/etc/nginx/lua/cfg.json`, which
+  `init_by_lua` reads during `nginx -t`). So the validator writes the files at
+  their real paths, runs `nginx -c <tmp> -t` with a timeout and rlimits, then
+  wipes the managed roots. Concurrency comes from replicas (HPA on the
+  control plane's validator queue metric). This needs no extra privileges,
+  unlike a mount namespace per request.
+- **Isolation between tenants.** A compromised validator in a shared pool can
+  read later candidates' rendered `nginx.conf` of other tenants. That holds no
+  Secrets, but snippets sometimes hold credentials (for example a hard-coded
+  `proxy_set_header Authorization`). The registry therefore lets each
+  IngressController name its own validator pool, which can run in the
+  tenant's namespace. The default is open question 2.
+
+### 7.5 Fallback and failure policy
+
+- **No validator connected, or no answer within the budget.** The webhook falls
+  back to the render-only check (today's behaviour), adds an admission
+  warning (`validated without nginx -t: no validator available`) and
+  increments a metric.
+- **Strict mode.** `--admission-validation=required` rejects instead. The
+  default is open question 3.
+- `--disable-full-test` keeps its meaning: only the candidate is rendered and
+  tested.
+- **Webhook exposure.** The chart's NetworkPolicy for the control plane
+  allows ingress to the webhook port only from the API server's CIDR when the
+  value is set. The agent port is open to every namespace, because the mTLS
+  client certificate is required there.
+
+### 7.6 How this satisfies spec 3 and pins where validation ran
+
+- **No nginx in the control plane pod.** The control plane image is
+  distroless, without nginx, and the control plane pod has a single
+  container.
+- **The validating side has no API token.** The validator pod passes
+  `assertNoKubernetesAPICredentials` like a data plane pod.
+- **Where it ran.** Every validation is recorded with the validator identity
+  the **control plane authenticated** (pod name and UID from the TokenReview),
+  not one the validator reports about itself:
+  - in the metric
+    `ingress_nginx_control_plane_validations_total{ingress_controller,validator_namespace,validator_pod,result}`;
+  - at `-v=2`, in a log line.
+
+  The spec reads the counter before and after the rejected Ingress, requires
+  the increment on a validator pod, and runs the no-credentials check on
+  exactly that pod. A validator in a third pod that holds a token would then
+  fail the spec instead of passing it by elimination.
+
+## 8. Compatibility and migration
+
+### 8.1 Modes
+
+| Mode | What runs | Purpose |
+| --- | --- | --- |
+| `legacy` (default until PR 11) | today's single process. After PR 4 it is the control plane and the agent in one process, wired by the in-process transport | no behaviour change; it is how the refactor is proven |
+| `split` | control plane pods + data plane pods + validator pods | target |
+
+No transitional two-container mode, with the control plane and the agent in
+one pod over localhost, is proposed (open question 4):
+
+- It cannot pass spec 1: that spec requires `automountServiceAccountToken:
+  false` on the pod and allows exactly one projected token, the agent one,
+  while the control plane container needs an API token.
+- It ties control plane replicas to data plane replicas, which brings back
+  N informer caches.
+- It adds a third mode to test.
+
+Upstream's 2023 proposal (`docs/enhancements/20231001-split-containers.md`)
+took that route; section 11 covers it.
+
+### 8.2 Chart
+
+Values keep their paths where the meaning is unchanged:
+
+- **`controller.*`** keeps describing the pods that serve traffic: image,
+  ports, Service, resources, affinity, probes, HPA/KEDA, `config` (the
+  controller ConfigMap), `ingressClassResource`, `ingressClass`,
+  `allowSnippetAnnotations`, `metrics`, `tcp`/`udp`, `hostNetwork`/`hostPort`
+  and `kind` (Deployment/DaemonSet). In split mode these pods are the data
+  plane. Their labels stay `app.kubernetes.io/component: controller`, so the
+  LoadBalancer Service, PDB and NetworkPolicy selectors are unchanged.
+- **`controller.split.enabled`** (default `false`) switches modes.
+- **`controlPlane.*`** (new): replicas, resources, image, PDB, nodeSelector,
+  `agentTLS` (self-generated or cert-manager) and `registry` (inline entries
+  for topology B).
+- **`validator.*`** (new): `enabled`, replicas, HPA and resources.
+- **`dataPlane.controlPlaneAddress`** (new) points a tenant-only release at a
+  control plane installed elsewhere. With it, the release renders only the
+  data plane, its ServiceAccount, the empty agent TLS Secret with its Role,
+  and the controller ConfigMap.
+
+Values that move to the control plane in split mode, with paths unchanged
+and the chart routing them:
+
+- `controller.admissionWebhooks.*`;
+- `controller.electionID` and `controller.electionTTL`;
+- `controller.publishService`;
+- `controller.scope.*` and `controller.configMapNamespace`;
+- `controller.watchIngressWithoutClass` and `controller.ingressClassByName`;
+- `controller.enableTopologyAwareRouting`;
+- `controller.reportNodeInternalIp`.
+
+`controller.extraArgs`: the chart routes known flags to the side that owns
+them, using the table in 8.3, and passes unknown flags to the control plane
+with a NOTES warning.
+
+`controller.maxmindLicenseKey` goes to the agent (6.4).
+
+`serviceAccount.automountServiceAccountToken` is ignored for data plane pods
+in split mode: the chart forces `false`. The ClusterRole binds to the control
+plane's ServiceAccount; the data plane's ServiceAccount gets no Role.
+
+### 8.3 Flags
+
+Control plane (unchanged meaning):
+
+- class and IngressClass: `--controller-class`, `--ingress-class`,
+  `--watch-ingress-without-class`, `--ingress-class-by-name`;
+- scope and objects: `--watch-namespace`, `--watch-namespace-selector`,
+  `--configmap`, `--tcp-services-configmap`, `--udp-services-configmap`,
+  `--default-ssl-certificate`, `--default-backend-service`;
+- status: `--publish-service`, `--publish-status-address`, `--update-status`,
+  `--update-status-on-shutdown`, `--report-node-internal-ip-address`;
+- leader election: `--election-id`, `--election-ttl`,
+  `--disable-leader-election`;
+- admission: `--validating-webhook*`, `--disable-full-test`, `--deep-inspect`;
+- syncing: `--sync-rate-limit`, `--dynamic-configuration-retries`,
+  `--disable-sync-events`;
+- rendering: `--enable-ssl-passthrough`, `--enable-metrics` (the Lua monitor
+  part), `--monitor-max-batch-size`, `--maxmind-edition-ids`, the listen port
+  flags, `--disable-catch-all`, `--disable-svc-external-name`,
+  `--enable-topology-aware-routing`;
+- API access: `--kubeconfig`, `--apiserver-host`.
+
+In split mode the class, scope, object, status, rendering and port flags
+define the implicit registry entry.
+
+New on the control plane:
+
+- `--data-plane-registry` (namespace/name of the ConfigMap);
+- `--data-plane-service-account` (the implicit entry's identity);
+- `--agent-listen-address` (default `:8443`);
+- `--agent-tls-{ca,cert,key}-file`;
+- `--fake-certificate-secret`;
+- `--admission-validation=best-effort|required|disabled`;
+- `--template-env`.
+
+Agent:
+
+- connection: `--control-plane-address` (default
+  `ingress-nginx-control-plane.<POD_NAMESPACE's control plane>.svc:8443`;
+  the chart sets it), `--tls-{ca,cert,key}-file`, `--token-file`,
+  `--role=agent|validator`;
+- local: `--status-port`, `--stream-port`, `--healthz-port`,
+  `--health-check-path`;
+- shutdown: `--shutdown-grace-period`, `--post-shutdown-grace-period`;
+- metrics: `--metrics-per-host`, `--metrics-per-undefined-host`,
+  `--report-status-classes`, `--time-buckets` and the other bucket flags,
+  `--exclude-socket-metrics`;
+- GeoIP: `--maxmind-license-key`, `--maxmind-mirror`,
+  `--maxmind-retries-count`, `--maxmind-retries-timeout`;
+- other: `--profiling`, `--profiler-port`, `--internal-logger-address`.
+
+The agent refuses API and watch flags with a clear error, so a copied
+argument list fails loudly instead of being ignored.
+
+Deprecated in split mode and removed with legacy mode: none of the
+user-facing flags. Only `NGINX_BINARY` and the hidden test flags move to the
+agent.
+
+### 8.4 `--watch-namespace`, selectors and IngressClass in the new layout
+
+- In the implicit entry the semantics are unchanged.
+- In registry entries `scope` replaces both flags. It is also the Secret
+  boundary (6.2), which is new.
+- Class matching is per entry and uses today's code
+  (`store.GetIngressClass`, `ingressclass.Configuration`).
+- An Ingress matched by two entries (same class, overlapping scopes) cannot
+  happen: one class value maps to at most one entry (3.4).
+- The webhook (`CheckIngress`) first finds the entry for the candidate's
+  class. If none matches, it accepts without checks, as today for a class the
+  controller does not own.
+
+### 8.5 Upgrade path for an existing install
+
+1. Upgrade to a release with split support. Legacy mode is the default, so
+   nothing changes.
+2. Set `controller.split.enabled=true` and run `helm upgrade`. The chart:
+   1. creates the control plane Deployment and its Service, the validator
+      Deployment, and the agent TLS Secret and Role;
+   2. rebinds the ClusterRole to the control plane ServiceAccount;
+   3. points the webhook Service at the control plane pods;
+   4. rolls the controller pods into data plane pods (same name, labels and
+      Service).
+
+   New data plane pods become Ready only after their first snapshot, so the
+   rolling update waits for the control plane and does not drop traffic.
+   Reloads: one per new pod, as on any rollout today.
+3. Roll back with `helm rollback`. The legacy pods come back with the
+   ClusterRole.
+
+The release notes must say:
+
+- the data plane ServiceAccount loses its RBAC, so tooling that uses the
+  controller pod's token breaks;
+- `kubectl exec` into the controller container still works, but
+  `/dbg`-style API access does not;
+- custom templates calling `getenv` need `--template-env`.
+
+## 9. Testing
+
+### 9.1 Golden tests: the proof that the split changes nothing
+
+`TestGoldenDataPlane` (`golden_test.go`) feeds fixtures through the real store
+and `syncIngress` and records what reaches NGINX. The split reuses the same
+fixtures and the same `golden/` directories:
+
+1. **Close the gaps first** (PR 1). These items from "Not covered" become
+   fixtures or steps:
+   - a certificate-only Secret update (servers POST only, plus the new PEM
+     file);
+   - an Ingress change that needs a reload;
+   - a failing `nginx -t` (stub exits 1; `calls.txt` shows no reload and
+     `runningConfig` is not advanced);
+   - a failing Lua POST (retries);
+   - `--enable-ssl-passthrough` (passthrough backends recorded);
+   - `ssl-session-ticket-key` and `ssl-dh-param`.
+
+   The admission path gets its own golden: the render-only result and the
+   rendered `nginx.conf` for a candidate.
+2. **Parameterise the transport.** The test runs every fixture once per data
+   plane implementation and compares against the **same** golden files:
+   - `local`: today's code path behind the `DataPlane` interface (PR 3);
+   - `inproc`: snapshot encoded to protobuf and decoded by the agent library
+     in the same process; the agent writes the files, runs the stub nginx and
+     POSTs to the recorder (PR 4);
+   - `grpc`: the same over `bufconn` with real mTLS (test CA), the
+     interceptor, and a fake TokenReview returning bound pod claims (PR 6).
+
+   Because the agent uses the same temp file pattern and paths, the existing
+   normalisations apply unchanged. The `nginx -t` content equals the written
+   `nginx.conf` check also moves with `testTemplate` into the agent.
+3. **Snapshot-level assertions** (new, `grpc` and `inproc` only):
+   - two control plane instances built from the same objects produce the
+     same `Snapshot.id` and `reload_key` (the fake certificate and
+     checksum-line cases from 3.7 and 4.6);
+   - a reconnect with a matching `AppliedState` sends nothing, so
+     `calls.txt` records `# nothing sent to NGINX`;
+   - an agent restart with NGINX still running reloads nothing and resends
+     the three bodies.
+4. **Two IngressControllers.** A new fixture with two registry entries in
+   different namespaces:
+   - each entry's artefacts must equal a single-controller run of only its
+     own objects;
+   - no blob of one entry may contain a byte sequence of the other entry's
+     Secret data;
+   - a cross-scope `auth-tls-secret` reference is denied (6.2).
+
+The README in `testdata/golden/` is updated in the same PRs: transports,
+"Not covered" and the admission path.
+
+### 9.2 Unit tests for the protocol and identity
+
+The interceptor gets a table test of the spec-2 cases:
+
+- no client certificate, or one from another CA: the handshake fails;
+- a valid certificate with:
+  - another ServiceAccount's token: `PermissionDenied`, no snapshot;
+  - a token for the wrong audience: `Unauthenticated`;
+  - a token without bound pod claims: `Unauthenticated`;
+  - a pod UID mismatch: `Unauthenticated`;
+  - its own token: exactly its own snapshot.
+
+A validator identity sending `ApplyResult` is refused. An agent identity
+sending `ValidateResult` is refused. Path traversal in a manifest
+(`../`, outside the managed roots) is refused by the agent.
+
+### 9.3 Enabling the pending security specs, and the deferred notes from PR #2
+
+The specs switch from `PDescribe` to `framework.IngressNginxDescribe` in
+PRs 8 and 9.
+
+Framework changes:
+
+- the framework deploys the control plane, validator and data plane
+  separately;
+- `f.ControllerPod()` returns the control plane pod and `f.NginxPod()` a data
+  plane pod;
+- the control plane log dump (removed in PR #2 until the pods differ) comes
+  back;
+- spec 2 gets a small test client in `test/e2e/framework` that speaks the
+  agent protocol with the shared client certificate and a token minted by
+  `CreateToken`, which the spec already does.
+
+The six notes deferred in PR #2:
+
+1. **"The specs assume `sh`, `find`, `grep` and `wget` in every
+   container."** The checks run from an ephemeral debug container
+   (`pods/ephemeralcontainers`) with the e2e `test-runner` image, targeting
+   the container under test (`targetContainerName`). It inspects that
+   container through `/proc/<pid>/root` and `/proc/<pid>/environ`. The
+   distroless control plane needs this from day one.
+2. **"With `find`/`grep` missing, `2>/dev/null; true` passes without
+   searching."** The checker image asserts `command -v find grep wget`
+   first and fails otherwise. Searches run without `2>/dev/null` on the
+   root, and errors other than permission denied fail the spec.
+3. **"`nginx -t` without an API token is proven by elimination."** It is
+   pinned by the authenticated validator identity in
+   `ingress_nginx_control_plane_validations_total` (7.6). The spec also
+   asserts that the webhook Service's endpoints are control plane pods only.
+4. **"The nginx binary check is by name only."** For the control plane pod,
+   the spec asserts that the container's filesystem holds no executable
+   other than an allowlist (the control plane binary). This is cheap with
+   distroless and catches `openresty` or any rename. The name check stays as
+   a fast first assertion.
+5. **"A second or `subPath` mount of the token volume is not handled."** The
+   mount collection keys on (container, mount path) and handles `subPath` by
+   joining it to the projected path. Every mount of the token volume counts
+   as a known agent token location, and there is still exactly one projected
+   source.
+6. **"The 401 check repeats per container on the same token."** One API
+   request per distinct projected source, made from one container.
+   Per-container checks keep only the "no other token" search.
+
+### 9.4 Other e2e changes
+
+- **Today's suites run against `split` mode** in a new CI matrix column,
+  first as non-blocking, then as blocking before the default flips in PR 11.
+  Specs that read controller logs or the reload count already use the
+  controller accessors (PR #2), and reload messages come from the control
+  plane with the pod named.
+- **New specs:**
+  - control plane down: the data plane keeps serving, the readiness of
+    running pods holds, and a new data plane pod stays not Ready;
+  - control plane rollout: no reload on any data plane pod (the `reload_key`
+    case);
+  - a certificate rotation reaches Lua without a reload, with the existing
+    `dynamic_certificates` specs in split mode;
+  - two IngressControllers in two namespaces: traffic, isolation and status
+    per class.
+- **`[Setting] Geoip2`** runs in split mode with the agent download path. Its
+  dependency on `github.com` (noted in PR #2) is a separate change.
+
+### 9.5 Performance checks
+
+These are added as CI jobs that report, not gate, until they have a baseline.
+The budgets are proposals to confirm on the first baseline:
+
+- **Dynamic update latency.** Time from an EndpointSlice update in the fake
+  client to the backends POST at the recorder, at 1k Ingresses and 5k
+  endpoints, for `local` and `grpc`. Budget: p99 within +20 ms of `local`.
+- **Reload path.** Time from an Ingress change to `nginx -s reload` with the
+  stub. Budget: within +50 ms of `local`, mostly blob transfer.
+- **Reload count.** Identical to today; this is asserted, not measured: the
+  goldens' `calls.txt` and the e2e reload-count specs.
+- **Control plane memory** with N = 1, 10 and 50 IngressControllers over the
+  same objects, against N legacy controllers (expectation in 3.5).
+- **Load.** `test/k6` load tests against a split install, for data plane
+  throughput sanity. The data path is unchanged, so no difference is
+  expected.
+
+## 10. Implementation plan
+
+Each PR is reviewable on its own, keeps the goldens identical, and keeps CI
+green. The default stays `legacy` until PR 11.
+
+| # | PR | Main content | Proof |
+| --- | --- | --- | --- |
+| 1 | goldens: close the gaps | fixtures and steps from 9.1 item 1; admission golden; README | goldens recorded on today's code |
+| 2 | file sink | `FileSink` interface; replace direct writes in `ssl`, `auth`, `store`, `nginx.go` (6.3); local implementation | goldens unchanged |
+| 3 | `DataPlane` interface | split `NGINXController` into model/render (`syncIngress` builds a `Snapshot` value) and `DataPlane.Apply` (local implementation holding `testTemplate`, the reload, `configureDynamically` IO, the stream send); host facts behind an interface; `reload_key`; persisted fake certificate | goldens unchanged (`local`) |
+| 4 | agent library + in-process transport | `pkg/apis/dataplane/v1` proto, `internal/dataplane/agent` (apply algorithm 4.6, managed roots, metrics computation); legacy binary wired through it | goldens for `local` and `inproc`; snapshot assertions |
+| 5 | move data-path code | SSL passthrough listener, socket/process/status collectors, healthz, chroot logger, GeoIP download, `/proc`-based worker wait → agent package; legacy binary still one process | goldens; e2e unchanged |
+| 6 | gRPC transport + identity | server (mTLS, TokenReview, bound claims, implicit registry entry, token expiry, blob service), client, cert generation; `cmd/dataplane` becomes the agent binary | goldens `grpc`; interceptor table test (9.2) |
+| 7 | images | distroless control plane image; data plane image with the agent; chroot variant | image build CI; e2e still legacy |
+| 8 | chart + e2e framework, split mode (opt-in) | values from 8.2, RBAC, NetworkPolicies, agent TLS Secret + Role; framework deploys split; specs 1 and 2 enabled; deferred notes 1, 2, 5, 6 | e2e split column (non-blocking) |
+| 9 | admission | validator role, pool, placeholders, `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled; notes 3, 4 | spec 3; admission golden |
+| 10 | many IngressControllers | registry ConfigMap, shared informers + per-entry views (3.5), scope enforcement (6.2), per-entry status/events | two-entry golden fixture; two-tenant e2e; memory check |
+| 11 | default flip | `split` default in the chart; e2e split column blocking; docs | full e2e |
+| 12 | remove legacy mode (next major) | delete the in-process wiring from `cmd/nginx`; legacy flags removed | — |
+
+PRs 2-5 are pure refactors under `legacy`. The riskiest one (PR 10) comes only
+after a single IngressController works end to end.
+
+## 11. Alternatives considered
+
+**Narrowing RBAC; namespace-scoped informers; a secret namespace filter.**
+These approaches limit what the token can read: watch only the namespaces
+selected by `--watch-namespace-selector`, or only Secrets in a list of
+namespaces. They fail for three reasons:
+
+- Namespaces appear dynamically, so the controller needs cluster-scoped
+  Namespace and IngressClass reads.
+- A per-namespace informer set needs a Role in every namespace, created ahead
+  of time.
+- Most importantly, whatever the token can read is still next to NGINX. Even
+  "Secrets in my namespace" is every Secret of that namespace, not only those
+  an Ingress references: database passwords, cloud credentials.
+
+Kubernetes cannot grant "read only the Secrets an Ingress references". The
+split removes the token instead of shrinking it.
+
+**Per-tenant full controllers with namespaced RBAC.** Each tenant runs
+today's controller with a Role in their namespace. The token next to NGINX
+still reads every Secret of the tenant's namespace and writes Ingress status
+and Events. It also costs one informer set and one leader election per
+tenant, keeps cluster-scoped reads (IngressClass), and gives the platform no
+central admission. It is strictly weaker than the split and more expensive
+at scale.
+
+**Moving tenants to Gateway API / NGINX Gateway Fabric.** NGF already has this
+architecture, and we borrow from it. But it changes the user API: Ingress
+objects, about 100 annotations and the ConfigMap keys would all need
+migration. It also drops the Lua dynamic configuration (endpoint changes
+without reloads in NGINX OSS) and the ingress-nginx template that custom
+templates and snippets rely on. It is a fine target for new tenants, not a fix
+for existing ones (non-goal).
+
+**Reusing nginx-agent v3 and its management protocol (as NGF does).** The
+agent and its protocol do not know the Lua endpoints or the stream socket. It
+manages NGINX with its own process and file model, and it brings a larger
+binary and configuration surface into every data plane pod. The parts that
+fit (file overview with hashes, chunked fetch, agent dials out, apply status)
+are borrowed as ideas. The ingress-nginx protocol is small enough to own.
+
+**Upstream's split-containers proposal**
+(`docs/enhancements/20231001-split-containers.md`). It proposed two containers
+in one pod, with the ServiceAccount mounted only in the controller container,
+and an HTTP listener in the NGINX container on port 3333 for test and reload.
+It keeps one pod per IngressController with cluster-wide informers in every
+replica. The pod still holds an API token, so spec 1 fails. Its control
+endpoint has no authentication. It does not address multi-tenancy. Its
+inventory of files and modules was useful input for 5.4.
+
+**Rendering in the agent, i.e. shipping the parsed model.** The control plane
+would send `ingress.Configuration` and the backend configuration, and the
+agent would render the template locally. That removes template/Lua skew,
+because both would live in one image. But it ships the full parsed model,
+including fields the template never uses. It moves host-dependent rendering
+into a place with no API context, so features like `ProxySetHeaders`
+ConfigMaps or dhparam would need more fields shipped. And the agreed split
+puts rendering in the control plane. Skew is handled by the one-minor rule
+instead (4.7).
+
+**NGF's identity details as-is.** NGF sets
+`automountServiceAccountToken: false` on the ServiceAccount but `true` on the
+pod template (`objects.go` ~:486 and ~:1858), so its data plane pods carry a
+default API token of a ServiceAccount without RBAC. That token still
+authenticates against the API server (discovery, self-subject reviews).
+Spec 1 here requires `false` on the pod and no API-audience token at all.
+NGF also falls back to "a running pod with this app label" when the bound pod
+claims are missing; this design refuses instead (4.4).
+
+## 12. Open questions for the owner
+
+1. **Registry as a ConfigMap now, CRD later?** Recommendation: ConfigMap
+   (`ingress-nginx-data-planes`) in v1. Revisit a cluster-scoped
+   `IngressController` CRD only if tenants need to see status there.
+2. **Validator pool default for multi-tenant installs: shared, or one per
+   IngressController?** Recommendation: shared for the single install, and per
+   IngressController (in the tenant namespace, 1 replica) when the registry
+   has more than one entry. Rendered configs can carry credentials in
+   snippets.
+3. **Admission when no validator answers: render-only with a warning, or
+   reject?** Recommendation: render-only with a warning and a metric
+   (`--admission-validation=best-effort`), which is today's behaviour, with
+   `required` as an opt-in.
+4. **A transitional two-container, one-pod mode?** Recommendation: no. It
+   cannot pass spec 1, and `legacy` already covers "no change" during
+   migration.
+5. **Agent client certificate distribution without a provisioner.**
+   Recommendation: the control plane fills a chart-created Secret through a
+   `resourceNames`-scoped Role in each data plane namespace; cert-manager as
+   an option. No cluster-wide Secret write for the control plane.
+6. **Version skew.** Recommendation: the control plane may be one minor
+   release newer than the agents. Upgrade the control plane first, and gate
+   template changes that need new Lua or modules on `agent_version`.
+
+## Assumptions not verified in code
+
+- Bound pod claims (`authentication.kubernetes.io/pod-name`, `pod-uid`) are
+  present in TokenReview results on every Kubernetes version the fork
+  supports.
+- `nginx -t` with placeholder TLS, CA, CRL and auth material accepts and
+  rejects the same configurations as with the real material (7.4).
+- Memory and latency figures in 3.5 and 9.5 are expectations and budgets,
+  not measurements.
+- The exact data plane volume layout for a writable `/etc/nginx/nginx.conf`
+  and `cfg.json` next to the image's `/etc/nginx` tree is decided in PR 7.
