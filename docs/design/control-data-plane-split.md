@@ -415,8 +415,9 @@ store/model/render pipeline per IngressController**:
   practice it is today's `k8sStore` with its informer construction lifted
   out. Its object getters are scoped to the entry (6.2).
 - **A per-IngressController sync queue** with its own rate limiter
-  (`--sync-rate-limit`), its own `runningConfig` and its own last rendered
-  snapshot.
+  (`--sync-rate-limit`), and its rendered state as maps keyed by render key:
+  `runningConfig` per zone, rendering and last snapshot per (zone, facts
+  hash) (3.6).
 - **Per-IngressController values in place of globals:** the pod details for
   events and status, the fake certificate (3.7), the GeoIP edition list and
   the host facts with the zone (3.6).
@@ -471,23 +472,61 @@ let an agent pick which zone's endpoints it receives; that is not a leak
 the `k8s.IngressNodeDetails` global.
 
 Pods of one data plane normally report the same facts. The control plane
-renders once per distinct render key and sends each agent the rendering for
-its key. Usually there is one. The render key is:
+renders once per distinct **render key** and sends each agent the rendering
+for its key. Usually there is one key per IngressController.
 
-- `nginx.conf`, `cfg.json` and the files: IngressController + facts hash;
-- the backends and stream bodies: the same, plus the zone, but only when the
-  view has at least one Service with topology-aware routing in use
-  (`service.kubernetes.io/topology-mode: auto` or
-  `trafficDistribution: PreferClose`) and `--enable-topology-aware-routing`
-  is set. Otherwise the zone is left out of the key, and all pods share one
-  backends body as today.
+**Render key.** (IngressController, zone, facts hash), where the zone is
+empty unless the view has at least one Service with topology-aware routing
+in use (`service.kubernetes.io/topology-mode: auto` or
+`trafficDistribution: PreferClose`) and `--enable-topology-aware-routing` is
+set. Without topology-aware routing all pods share one model, as today.
 
-The zone affects only endpoint lists, which `IsDynamicConfigurationEnough`
-clears, so `reload_key` does not vary by zone, and pods in different zones
-differ only in their backends and stream bodies. With topology-aware routing
-in use, an IngressController spread over three zones costs three backends
-bodies per change instead of one. The servers body does not depend on the
-zone.
+**Two levels of state, both maps.** The zone changes the model, not only
+the bodies: `getConfiguration` builds `Backends` (and the default backend
+and TCP/UDP endpoints) with zone-filtered endpoints (`controller.go` ~:541,
+~:618, ~:953, ~:1210), so `pcfg` differs per zone. Facts are not part of
+`pcfg` at all. Per IngressController the control plane therefore keeps:
+
+- per zone: `pcfg` from `getConfiguration(ings, zone)` and its own
+  `runningConfig`, compared with `Equal` and `IsDynamicConfigurationEnough`
+  as today. The Lua bodies are built from this level;
+- per (zone, facts hash): the rendered `nginx.conf`, `cfg.json`, files and
+  the last snapshot. The template is rendered from this level, with the
+  facts of the key.
+
+**Render on a new key.** `syncIngress` today returns early when
+`runningConfig.Equal(pcfg)` (`controller.go` ~:205). A new key has no entry
+in the maps, so its first sync always renders. When an agent's `Hello` or
+`FactsUpdate` names a key that has no rendering, or its pod's zone has no
+model, the stream handler enqueues a sync of that IngressController with
+the key marked new; the sync builds the missing model and rendering even
+when every existing key's `runningConfig` is equal. Keys that no stream has
+used for ten minutes are dropped. Facts are untrusted input, so the number
+of facts hashes per IngressController is capped (4.8); an agent whose facts
+would exceed the cap is refused with `FailedPrecondition` and a Warning
+Event, and keeps serving what it has applied.
+
+**GeoIP moves out of the store.** Today `store.setConfig` turns
+`use-geoip2` off for the whole view when the databases are missing
+(`store.go` ~:1229). A per-key decision cannot live there. The check moves
+into rendering: the view keeps the ConfigMap's `UseGeoIP2` as written, and
+`generateTemplate` works on a copy of the backend configuration with
+`UseGeoIP2` cleared when the key's facts report no databases. In legacy mode
+the facts provider reports the local `GeoLite2DBExists()`, so legacy output
+is unchanged. `BackendConfigChecksum` does not change with this: it is
+computed in `ReadConfig` (`template/configmap.go` ~:477), before today's
+flip, so today it already ignores GeoIP presence; the rendered `nginx.conf`,
+and with it `reload_key`, differ between keys with and without databases as
+they must.
+
+**Cost.** With topology-aware routing in use, one `getConfiguration` per
+zone per sync (the annotation parsing is cached in the view; the per-zone
+part is the endpoint selection), so an IngressController spread over three
+zones costs three models and three backends bodies per change instead of
+one. The zone affects only what `IsDynamicConfigurationEnough` clears, so
+`nginx.conf`, `reload_key` and the servers body are equal across zones for
+equal facts; a test in PR 3 asserts it. A second facts hash costs one more
+template rendering per reload-relevant change.
 
 `getenv`: the stock template does not call it, but custom templates may. In
 split mode the function reads from an allowlisted map the agent reports
@@ -1085,8 +1124,9 @@ is applied in today's order:
 
 Two kinds of state are kept apart in the control plane:
 
-- **Rendered state**, per replica and per IngressController: `runningConfig`
-  and the last snapshot. It advances when the replica renders; it does not
+- **Rendered state**, per replica, per IngressController and per render key
+  (3.6): `runningConfig` per zone and the last snapshot per (zone, facts
+  hash). It advances when the replica renders; it does not
   wait for acks, because a replica may hold none, some or all streams of an
   IngressController. This differs from today, where `runningConfig` advances
   only after the Lua POSTs succeeded (`controller.go` ~:270-279), so that the
@@ -1094,7 +1134,9 @@ Two kinds of state are kept apart in the control plane:
 - **Apply status**, per pod: the last `ApplyResult` of each stream the replica
   holds, exported as metrics and Events. It never feeds the rendering, so a
   registered (or compromised) agent cannot make the control plane re-render
-  by reporting failures.
+  by reporting failures. The one input from an agent that does trigger a
+  render is a new facts set or zone (3.6), and it only creates a rendering
+  for that key, bounded by the cap in 4.8.
 
 **Retries are owned by the agent**, per phase:
 
@@ -1167,6 +1209,9 @@ These are per stream, with defaults:
 - **`GetBlobs`.** At most 4 concurrent calls per agent; a blob is only served
   if it belongs to a snapshot sent on that agent's stream.
 - **Validation.** One request at a time per validator.
+- **Render keys.** At most 4 distinct facts hashes per IngressController at
+  a time (zones are not capped: they come from Node labels, not from the
+  agent), and at most one `FactsUpdate` per agent per 10 s.
 - **Re-authentication.** TokenReviews for an identity are rate-limited to 10
   per second.
 - **Unauthenticated streams.** At most 20 per source address at a time, and
@@ -2340,7 +2385,7 @@ green. The default stays `legacy` until PR 11.
 | --- | --- | --- | --- |
 | 1 | goldens: close the gaps | fixtures and steps from 9.1 item 1; admission golden; README | goldens recorded on today's code |
 | 2 | file sink | `FileSink` interface; replace direct writes in `ssl`, `auth`, `store`, `nginx.go` (6.3); local implementation | goldens unchanged |
-| 3 | `DataPlane` interface | split `NGINXController` into model/render (`syncIngress` builds a `Snapshot` value) and `DataPlane.Apply` (local implementation holding `testTemplate`, the reload, `configureDynamically` IO, the stream send); host facts and the zone behind an interface; the deterministic checksum line and `reload_key` as a render option, **off** in legacy mode | goldens unchanged (`local`); the two checksum tests of 4.6 with the option on |
+| 3 | `DataPlane` interface | split `NGINXController` into model/render (`syncIngress` builds a `Snapshot` value) and `DataPlane.Apply` (local implementation holding `testTemplate`, the reload, `configureDynamically` IO, the stream send); host facts and the zone behind an interface, rendered state as maps keyed by render key with the render-on-new-key path, the GeoIP check moved from `store.setConfig` into rendering (3.6); the deterministic checksum line and `reload_key` as a render option, **off** in legacy mode | goldens unchanged (`local`); the two checksum tests of 4.6 with the option on |
 | 4 | agent library + in-process transport | `pkg/apis/dataplane/v1` proto, `internal/dataplane/agent` (apply algorithm 4.6 with start order, retries and persisted state, managed roots, metrics computation); legacy binary wired through it | goldens for `local` and `inproc`; snapshot assertions with the checksum option on and the goldens' static fake certificate injected into both instances |
 | 5 | move data-path code | SSL passthrough listener, socket/process/status collectors, healthz, chroot logger, GeoIP download, `/proc`-based worker wait → agent package; legacy binary still one process | goldens; e2e unchanged |
 | 6 | gRPC transport + identity | server (mTLS, TokenReview, bound claims, implicit registry entry, token expiry, blob service), client; the `certs` subcommand with the profile of 4.5; per-entry fake certificates from a Secret (3.7), split mode only; `cmd/dataplane` becomes the agent binary | goldens `grpc`; interceptor and certificate table tests (9.2) |
