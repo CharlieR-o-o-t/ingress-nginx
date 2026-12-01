@@ -132,8 +132,9 @@ The attacker must not get:
 
 - **A compromised control plane.** It holds the API credentials by design.
   This proposal keeps it small (no nginx, no Lua, no shell in its image) and
-  feeds it only Kubernetes objects, but does not defend against its
-  compromise.
+  feeds it only Kubernetes objects (the one exception,
+  `--enable-ssl-chain-completion`, is limited in 8.3), but does not defend
+  against its compromise.
 - **Attacks on the traffic of the compromised IngressController itself.** An
   attacker who owns the NGINX of tenant A can read and change tenant A's
   traffic. The split limits the blast radius to A.
@@ -270,9 +271,11 @@ monitor socket and `/proc` for the process collector. A sidecar would need
 `shareProcessNamespace` and shared `emptyDir`s for `/etc/nginx`,
 `/etc/ingress-controller` and `/tmp/nginx`. With one uid, code in NGINX could
 still reach the sidecar's files through `/proc/<pid>/root`, so a sidecar adds
-moving parts without adding isolation. Possible later hardening, not part of
-this proposal: run the agent and the NGINX workers under different uids and
-make the token and client key readable only by the agent.
+moving parts without adding isolation. Possible later hardening for the data
+plane, not part of this proposal: run the agent and the NGINX workers under
+different uids and make the token and client key readable only by the agent,
+as the validator already does (7.4). The data plane does not need it for the
+goals of 1.2: its token and key yield only its own snapshot.
 
 Pod spec of the data plane:
 
@@ -1005,7 +1008,7 @@ the same way. Here:
 - Static manifests (`deploy/static/provider/*`, 8.5) contain the same Job
   as a plain Job. Until it has run, control plane pods wait in
   `ContainerCreating`.
-- After bootstrap, the **leader** renews leaves at two thirds of their
+- After bootstrap, the **leader** of the control plane Lease (3.9) renews leaves at two thirds of their
   lifetime and rotates CAs with an overlap bundle (the new CA is added to the
   trust bundles, leaves are re-issued, the old CA is removed one rotation
   later). It only updates the named Secrets above.
@@ -2011,7 +2014,7 @@ fixed set of named Secrets, which is what "read-mostly" means here.
 | nodes | get | cluster | as today; also the zone of a data plane pod (3.6) |
 | pods | get | cluster, or the data plane namespaces | **new:** bound pod check (4.4); `list` for status addresses (3.9) is already granted |
 | tokenreviews (`authentication.k8s.io`) | create | cluster | **new:** agent authentication (4.4) |
-| leases (`coordination.k8s.io`) | list, watch (cluster); get, update on the election Lease, create (control plane namespace) | as listed | leader election, as today |
+| leases (`coordination.k8s.io`) | list, watch (cluster); get, update on the status Lease and (**new**) the control plane Lease, create (control plane namespace) | as listed | leader election (3.9) |
 | namespaces | get | the scoped namespace only (`controller.scope` installs, ClusterRole with `resourceNames`) and the release namespace (Role) | as today; cluster-wide namespaces need only the `list`/`watch` of the first row |
 | secrets `ingress-nginx-control-plane-pki`, `-control-plane-tls`, `-fake-certificates` | get, watch, update, patch (`resourceNames`) | control plane namespace | **new:** renewal, rotation, per-entry fake certificates (3.7, 4.5) |
 | secrets `ingress-nginx-agent-tls` | get, watch, update, patch (`resourceNames`) | each data plane namespace (Role from the data plane chart) | **new:** client Secret distribution (4.5) |
@@ -2056,6 +2059,7 @@ New on the control plane:
 - `--agent-listen-address` (default `:8443`);
 - `--agent-tls-{ca,cert,key}-file`;
 - `--fake-certificate-secret`;
+- `--agent-ca-rotation-id` (8.5);
 - `--admission-validation=best-effort|required|disabled`;
 - `--admission-client-ca-file` and `--admission-trusted-source-cidrs`
   (optional; requests that pass either get the full rendering, all others
@@ -2091,7 +2095,7 @@ Flags not listed above:
 - both, each for its own listener: `--healthz-host`, `--profiler-address`.
 
 `--enable-ssl-chain-completion` is the one exception to "the control plane is
-fed only Kubernetes objects" (1.3): `fullChainCert` calls
+feeds it only Kubernetes objects" (1.3): `fullChainCert` calls
 `certUtil.FetchCertificateChain` (`ssl.go` ~:446-462), which follows the AIA
 issuer URL of a tenant's leaf certificate, so the pod with the cluster-wide
 token would make HTTP requests to tenant-chosen URLs and parse the answers.
@@ -2661,7 +2665,24 @@ claims are missing; this design refuses instead (4.4).
 11. **Where `ssl_expire_time_seconds` is exported.** Recommendation: every
     data plane pod (5.5), with a release note for alerts that use `count` or
     `sum`; exporting it from the control plane leader would change its
-    labels and its scrape target instead.
+    labels and its scrape target instead. During step 2 of a migration it
+    is missing while a control plane replica holds the status Lease (8.5).
+12. **Validator privileges.** The validator's agent runs as uid 0 with only
+    `SETUID`, `SETGID` and `KILL`, and runs `nginx -t` as uid 101 (7.4), so
+    its namespace needs Pod Security `baseline`. Recommendation: accept it
+    for the platform namespace; clusters that allow only `restricted` run
+    `--admission-validation=disabled` (today's render-only webhook). The
+    alternatives (same uid, or a second container) do not bound a hostile
+    `nginx -t` to one request.
+13. **`--enable-ssl-chain-completion` in multi-tenant installs.**
+    Recommendation: refuse it when the registry has entries other than the
+    implicit one (8.3); keep it for single-IngressController installs, where
+    it is not worse than today.
+14. **Default rollout of split mode.** Recommendation: two releases (8.5):
+    `controlPlane.enabled` default in release N, `controller.split.enabled`
+    in N+1, with the bootstrap Job refusing step 3 on a legacy install whose
+    control plane is not `Available`. The alternative, one release with the
+    guard only, makes every user who upgrades by defaults hit the guard.
 
 ## Assumptions not verified in code
 
@@ -2687,6 +2708,13 @@ claims are missing; this design refuses instead (4.4).
   to `SIGSTOP` the agent, read the token and the client key, and dial the
   control plane, and asserts that every step fails and the process is gone
   before the next request.
+- `nginx -t` on the isolated rendering of a candidate (7.4) rejects every
+  error that lies in the candidate itself; errors that need the entry's
+  ConfigMap are caught by the target agent. PR 9 compares both renderings
+  over the admission golden and the e2e snippet cases.
+- Every tool that renders the chart for an existing install either runs its
+  Helm hooks (so the upgrade guard of 8.5 applies) or is used with the
+  release notes; nothing else stops a skipped step 2.
 - Nodes carry `topology.kubernetes.io/zone` where topology-aware routing is
   used, as today's code already assumes (3.6).
 - Memory and latency figures in 3.5 and 9.5 are expectations and budgets,
