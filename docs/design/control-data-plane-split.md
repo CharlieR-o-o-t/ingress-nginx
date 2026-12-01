@@ -1798,6 +1798,7 @@ New on the control plane:
 - `--agent-tls-{ca,cert,key}-file`;
 - `--fake-certificate-secret`;
 - `--admission-validation=best-effort|required|disabled`;
+- `--admission-client-ca-file` (optional, 7.5);
 - `--template-env`.
 
 Agent:
@@ -2249,8 +2250,9 @@ claims are missing; this design refuses instead (4.4).
 2. **Validator pool default for multi-tenant installs: shared, or one per
    IngressController?** Recommendation: shared for the single install, and per
    IngressController (in the tenant namespace, 1 replica) when the registry
-   has more than one entry. Rendered configs can carry credentials in
-   snippets.
+   has more than one entry. The clean-up of 7.4 keeps a hostile candidate
+   to its own request, but it is the only barrier between tenants in a
+   shared pool, and rendered configs can carry credentials in snippets.
 3. **Admission when no validator answers: render-only with a warning, or
    reject?** Recommendation: render-only with a warning and a metric
    (`--admission-validation=best-effort`), which is today's behaviour, with
@@ -2268,6 +2270,34 @@ claims are missing; this design refuses instead (4.4).
 6. **Version skew.** Recommendation: the control plane may be one minor
    release newer than the agents. Upgrade the control plane first, and gate
    template changes that need new Lua or modules on `agent_version`.
+7. **Custom templates per IngressController in topology B?** One control
+   plane has one `nginx.tmpl` (8.2). Recommendation: no per-entry templates
+   in v1; `controller.customTemplate` applies to every entry of that control
+   plane. A tenant that needs its own template gets its own control plane.
+   Revisit with a registry field naming a template ConfigMap in the control
+   plane namespace if that becomes common.
+8. **Container restart while the control plane is down: restore, or wait?**
+   Recommendation: restore the persisted last snapshot from the pod's
+   `emptyDir` and serve (3.9). It holds nothing the `emptyDir` does not
+   already hold, and the alternative makes every data plane container
+   restart depend on the control plane. A new pod still waits.
+9. **`nginx -t` in admission when the webhook port is not restricted.** The
+   chart cannot restrict it correctly by default (7.5). Recommendation: run
+   `nginx -t` anyway (`best-effort`), because a direct AdmissionReview only
+   reaches a validator without token, Secrets, live traffic or egress, and
+   cleaned up after the request; NOTES recommend
+   `controlPlane.admissionWebhooks.allowedSourceCIDRs`. The stricter
+   alternative is `--admission-validation=disabled` unless that value or
+   `--admission-client-ca-file` is set, which keeps today's render-only
+   webhook on default installs and leaves spec 3 to opt-in installs.
+10. **`--annotations-prefix` and `--enable-annotation-validation` per
+    IngressController?** Recommendation: control-plane-wide in v1 (3.5);
+    they are parser globals, and entries that need a different prefix are
+    rare enough to get their own control plane.
+11. **Where `ssl_expire_time_seconds` is exported.** Recommendation: every
+    data plane pod (5.5), with a release note for alerts that use `count` or
+    `sum`; exporting it from the control plane leader would change its
+    labels and its scrape target instead.
 
 ## Assumptions not verified in code
 
@@ -2277,8 +2307,19 @@ claims are missing; this design refuses instead (4.4).
 - `nginx -t` with placeholder TLS, CA, CRL and auth material accepts and
   rejects the same configurations as with the real material (7.4).
 - The deterministic checksum line covers every reload-relevant field that
-  `Configuration.Equal` compares, and the stock template renders no
-  endpoint-level data into `nginx.conf` (4.6); PR 3 proves both with tests.
+  `Configuration.Equal` compares, and no byte of `nginx.conf` depends on
+  anything `IsDynamicConfigurationEnough` clears (backends, L4 endpoints,
+  server certificates; `buildProxyPass` reads `Backends`) (4.6); PR 3
+  proves both with tests.
+- A `data`-less Secret manifest applied by Helm, client-side apply and
+  server-side apply (and the common GitOps tools in self-heal mode) leaves
+  the `data` written by the control plane alone (4.5); PR 8 tests it.
+- A same-uid process cannot reach a non-dumpable agent (no
+  `CAP_SYS_PTRACE` in the validator pod), and killing every other process
+  in the container after each validation leaves nothing running (7.4);
+  PR 9 tests it with a candidate that forks a background process.
+- Nodes carry `topology.kubernetes.io/zone` where topology-aware routing is
+  used, as today's code already assumes (3.6).
 - Memory and latency figures in 3.5 and 9.5 are expectations and budgets,
   not measurements.
 - The exact data plane volume layout for a writable `/etc/nginx/nginx.conf`
