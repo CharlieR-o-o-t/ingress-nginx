@@ -109,7 +109,8 @@ attacker gets at most:
 With code execution in a validator's `nginx -t` (7.4) the attacker gets at
 most the one candidate it was sent: for a caller the webhook cannot
 authenticate, a rendering of the candidate alone in which every object it
-references is a placeholder, so nothing but what the caller sent; for an
+references is a placeholder, so nothing of any IngressController's
+configuration beyond the non-confidential items 7.4 lists; for an
 authenticated API server request, the rendering of the IngressController
 whose scope holds the candidate's namespace, which the Ingress author could
 already run in that IngressController's data plane (7.4, "What the
@@ -296,7 +297,8 @@ layout (no API token, one projected agent token), with the agent started in
 `--role=validator` and the hardening of 7.4 (read-only root filesystem,
 egress only to the control plane). One difference in the security context:
 the validator's agent runs as uid 0 with every capability dropped except
-`SETUID`, `SETGID` and `KILL`, and runs `nginx -t` as uid 101, so the
+`SETUID`, `SETGID`, `KILL` and `NET_BIND_SERVICE`, and runs `nginx -t` as
+uid 101, so the
 process that handles a hostile candidate cannot signal the agent or read its
 token and client key (7.4). The data plane keeps today's uid 101 for both.
 It serves no traffic: no Service selects it for ports 80/443, and NGINX is
@@ -725,6 +727,8 @@ message AppliedState {
   bytes servers_sha256 = 4;
   bytes stream_sha256 = 5;
   bool nginx_running = 6;
+  bool restored = 7;                // applied from the persisted state on container start (3.9, 5.5)
+  google.protobuf.Timestamp restored_at = 8;
 }
 
 message ControlMessage {
@@ -798,7 +802,8 @@ message ValidateRequest {
 message ValidateResult {
   string id = 1;
   bool ok = 2;
-  bytes nginx_output = 3;
+  bytes nginx_output = 3;               // relayed to the webhook caller, capped at 4 KiB (7.4)
+  bool cleanup_ok = 4;                  // every uid-101 process killed and the writable paths wiped (7.4)
 }
 ```
 
@@ -806,7 +811,10 @@ PassthroughBackend, ListenPorts, GetBlobsRequest and BlobChunk are obvious
 from `ingress.SSLPassthroughBackend`, `ngx_config.ListenPorts` and NGF's
 `GetFileStream` (`file.go` ~:83). The control plane accepts `Hello` and
 `FactsUpdate` from both roles, `ValidateResult` only from a validator and
-`ApplyResult` only from an agent.
+`ApplyResult` only from an agent. A `FactsUpdate` beyond the rate or the
+facts-hash cap of 4.8 is refused with `FailedPrecondition` on the stream
+(3.6). A validator whose `ValidateResult` has `cleanup_ok: false` gets no
+further request on that stream (7.4).
 
 ### 4.2 Full snapshot, content by hash
 
@@ -1486,6 +1494,11 @@ touching its parser.
   default), and the getters are unscoped as today. Behaviour is unchanged:
   one IngressController cannot leak to another, because there is no other.
 
+The admission webhook's isolated rendering for untrusted callers (7.4) does
+not use these getters at all: every reference of the candidate becomes a
+placeholder without a lookup. The scoped getters apply to the trusted
+(full) rendering, as to every snapshot.
+
 The tests in section 9 check this per blob: a fixture with two
 IngressControllers asserts that no blob of A contains any byte sequence of
 B's Secrets or of the data of B's ConfigMaps, with one cross-scope reference
@@ -1527,7 +1540,8 @@ a data plane without the files (failed download, volume not mounted), and its
 
 So file presence is a host fact (3.6): the agent reports the edition files it
 finds in `geoip_databases`, and the control plane evaluates today's check
-against that list, per render key, in place of `GeoLite2DBExists`. A pod
+against that list, per render key, in place of `GeoLite2DBExists`. The check
+moves from `store.setConfig` into rendering for that (3.6). A pod
 whose download has not finished renders without GeoIP2, exactly as a
 controller does today when its databases are missing at ConfigMap load.
 
@@ -1710,7 +1724,15 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
        whether an object exists. The entry's parser settings
        (`allow-snippet-annotations`, `annotations-risk-level`, the word
        blocklist) still apply, because they run in the control plane and are
-       not sent. The validator then holds only what the caller sent.
+       not sent. The validator then holds what the caller sent plus these
+       items, none of them tenant configuration: the validator's own facts;
+       the entry's listen ports, SSL passthrough and metrics switches from
+       the registry (they shape the `listen` and Lua lines); the control
+       plane's template, which may be a custom one (8.2); and one bit per
+       request of the entry's parser settings, since a snippet is either
+       accepted or refused. A custom template that hard-codes secrets would
+       expose them; the chart documentation says templates are not a place
+       for secrets.
   3. `ValidateResult.nginx_output` is returned to the caller, capped at
      4 KiB. With the two rules above it can only contain what the caller sent,
      the built-in defaults and placeholders, or, for a trusted caller,
@@ -1768,27 +1790,34 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   not signals) and read the token and client key. The validator therefore
   separates the two by uid:
   - **Two uids.** The agent runs as uid 0 with `capabilities.drop: [ALL]`
-    and `add: [SETUID, SETGID, KILL]`, `allowPrivilegeEscalation: false`
-    and no `fsGroup`. It starts `nginx -t` with
-    `SysProcAttr.Credential` set to uid 101 / gid 82 (the image's
-    `www-data`, as today) in its own process group. The change from uid 0
-    to 101 clears every capability of the child, and `no_new_privs`
-    (from `allowPrivilegeEscalation: false`) keeps it from regaining any
-    through `execve`. The uid-101 child cannot signal, `ptrace` or read
-    `/proc/<pid>/environ` of the uid-0 agent or of PID 1.
+    and `add: [SETUID, SETGID, KILL, NET_BIND_SERVICE]`,
+    `allowPrivilegeEscalation: false` and no `fsGroup`. It starts
+    `nginx -t` with `SysProcAttr.Credential` set to uid 101 / gid 82 (the
+    image's `www-data`, as today) in its own process group, and with
+    `NET_BIND_SERVICE` as the child's only (ambient) capability, so
+    `nginx -t` can do whatever today's NGINX does with low ports; the
+    nginx binary's file capability does not apply under `no_new_privs`.
+    The change from uid 0 to 101 drops every other capability, and
+    `no_new_privs` (from `allowPrivilegeEscalation: false`) keeps the
+    child from regaining any through `execve`. The uid-101 child cannot
+    signal, `ptrace` or read `/proc/<pid>/environ` of the uid-0 agent or
+    of PID 1.
   - **Credentials unreadable by the child.** The projected token and the
     client TLS Secret are mounted with `defaultMode: 0400`; with no
     `fsGroup` they are owned by uid 0, so the child cannot open them. The
     agent also marks itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) as
     defense in depth.
   - **Candidate files** are written by the agent, readable by gid 82 and
-    not writable by the child; the managed roots and `/tmp` are owned by
-    uid 0, so the child can create files only in the per-request scratch
-    directory the agent hands it.
+    not writable by the child; the managed roots are owned by uid 0. What
+    `nginx -t` itself must write is created by the agent for each request,
+    owned by uid 101, inside the wiped area: `/tmp/nginx` (the
+    `nginx-cfg*` file, the `*_temp_path` directories and the auth cache
+    path of `nginx.tmpl`) and `/var/log/nginx` (log files that
+    `nginx -t` opens). The child can create files only there.
   - **Reliable clean-up.** After `nginx -t` returns or times out, the agent
     sends `SIGKILL` to every process of uid 101 (it holds `CAP_KILL`, and
     the child cannot stop it), checks `/proc` that none is left, and wipes
-    the managed roots, the scratch directory and `/tmp`. If any uid-101
+    the managed roots, `/tmp` and `/var/log/nginx`. If any uid-101
     process survives, the agent reports the failure and exits; the
     container restarts, which ends every process of the container.
   - **Liveness probe, mandatory.** The validator pod has a liveness probe
@@ -1809,8 +1838,8 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
     not.
 
   **Cost.** The validator does not meet the Pod Security `restricted`
-  profile: it runs as uid 0 with three added capabilities. `SETUID`,
-  `SETGID` and `KILL` are in the `baseline` profile's allowed list (as is
+  profile: it runs as uid 0 with added capabilities. `SETUID`, `SETGID`,
+  `KILL` and `NET_BIND_SERVICE` are in the `baseline` profile's allowed list (as is
   `SYS_CHROOT`, which today's chroot image already adds), so the
   validator's namespace needs `baseline`. The
   platform namespace holds it, not a tenant namespace. A cluster that
@@ -1846,7 +1875,10 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
 - **No validator connected, or no answer within the budget.** The webhook falls
   back to the render-only check (today's behaviour), adds an admission
   warning (`validated without nginx -t: no validator available`) and
-  increments a metric.
+  increments a metric. For a caller that is not trusted (7.4) the render-only
+  check uses the isolated rendering too, without lookups, so the fallback
+  does not turn into an oracle for which objects exist in other tenants'
+  namespaces.
 - **Strict mode.** `--admission-validation=required` rejects instead. The
   default is open question 3.
 - `--disable-full-test` keeps its meaning: only the candidate is rendered and
@@ -2675,7 +2707,7 @@ claims are missing; this design refuses instead (4.4).
     labels and its scrape target instead. During step 2 of a migration it
     is missing while a control plane replica holds the status Lease (8.5).
 12. **Validator privileges.** The validator's agent runs as uid 0 with only
-    `SETUID`, `SETGID` and `KILL`, and runs `nginx -t` as uid 101 (7.4), so
+    `SETUID`, `SETGID`, `KILL` and `NET_BIND_SERVICE`, and runs `nginx -t` as uid 101 (7.4), so
     its namespace needs Pod Security `baseline`. Recommendation: accept it
     for the platform namespace; clusters that allow only `restricted` run
     `--admission-validation=disabled` (today's render-only webhook). The
@@ -2707,7 +2739,9 @@ claims are missing; this design refuses instead (4.4).
   server-side apply (and the common GitOps tools in self-heal mode) leaves
   the `data` written by the control plane alone (4.5); PR 8 tests it.
 - In the validator, a uid-101 child started by a uid-0 agent that holds only
-  `SETUID`, `SETGID` and `KILL` ends up with no capabilities, cannot signal
+  `SETUID`, `SETGID`, `KILL` and `NET_BIND_SERVICE` ends up with only the
+  ambient `NET_BIND_SERVICE`, can run `nginx -t` on a full rendering with the
+  writable paths of 7.4 (no bind or mkdir `[emerg]`), cannot signal
   or `ptrace` the agent or PID 1, cannot open the 0400 root-owned token and
   client key, and is reliably killed by the agent's `SIGKILL` sweep (7.4).
   This follows from Linux permission rules and was not run here. PR 9
