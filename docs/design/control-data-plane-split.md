@@ -154,7 +154,8 @@ The attacker must not get:
 - G6. The admission webhook can run `nginx -t` again, which it cannot today
   (section 7), without running it next to the API token (spec 3).
 - G7. A data plane keeps serving its last configuration while the control
-  plane is down.
+  plane is down, including across a container restart inside the same pod.
+  A new data plane pod needs the control plane to become Ready (3.9).
 - G8. Every step is reviewable on its own and keeps CI green (section 10).
 
 ### Non-goals
@@ -518,13 +519,26 @@ DaemonSet work as today.
   that. Today a controller crash restarts the container, and NGINX with it;
   after the split, NGINX survives a control plane outage, so availability
   improves.
-- A new or restarted data plane pod has no configuration and stays not Ready
-  until it has applied its first snapshot. That is the safe choice: it
-  receives no traffic. The agent does not persist snapshots beyond the pod's
-  `emptyDir`, so Secret material does not outlive the pod.
-- If only the agent process restarts (NGINX keeps running), the agent
-  rebuilds its applied state from the files on disk and resends all Lua
-  bodies (4.6).
+- A **new** data plane pod (empty `emptyDir`s) has no configuration and stays
+  not Ready until it has applied its first snapshot. That is the safe choice:
+  it receives no traffic. Liveness does not depend on a snapshot (5.1), so
+  the kubelet does not restart it in a loop while it waits.
+- The agent cannot restart on its own while NGINX keeps running: it is the
+  direct child of `dumb-init` (`rootfs/Dockerfile` `ENTRYPOINT`), so when it
+  exits the container exits and NGINX with it. What does happen is a
+  **container restart inside the same pod** (agent crash, OOM kill, a failed
+  liveness probe). The `emptyDir`s then still hold the files of the last
+  applied snapshot. The agent also keeps the last applied snapshot's
+  manifest and its three Lua bodies in the same `emptyDir`
+  (`/tmp/nginx/applied/`), next to the PEM files that already hold the same
+  Secret material, so nothing new outlives the pod. On a container restart
+  the agent starts NGINX as on a fresh pod (4.6 step 0), applies that
+  persisted snapshot as its first apply (`nginx -t`, reload, the three POSTs),
+  becomes Ready and reports it in `AppliedState` when it connects. If the
+  control plane is up, it then sends its current snapshot, which is a no-op
+  when nothing changed. A container restart therefore does not need the
+  control plane; a new pod does (open question 8). The persisted state is
+  checked against its own hashes, and a mismatch is treated as "no state".
 
 ## 4. Protocol
 
@@ -599,7 +613,7 @@ message Blob {
 
 message File {
   string path = 1;                  // absolute, under an allowlisted root
-  uint32 mode = 2;                  // as the controller sets it today (0600 / 0644)
+  uint32 mode = 2;                  // as the controller sets it today: 0700 (file.ReadWriteByUser) or 0644 (CA/CRL), see files.txt
   Blob content = 3;
   bool secret = 4;                  // derived from a Secret: replaced by placeholders for validators
 }
@@ -691,6 +705,16 @@ Consequences:
   snapshots in the order received and acks each one. If a snapshot arrives
   while the previous one is still applying, the agent applies only the
   newest.
+- A content hash has no order **across streams**. Replicas lag behind the
+  API server by different amounts, and every agent reconnects at least once
+  an hour (token expiry, 4.4), possibly to a replica that is behind. It then
+  applies an older backends body for as long as that replica lags, which a
+  single NGINX never sees today. This is accepted: informer lag is normally
+  well under a second, the next informer event on that replica sends the
+  current state, and the control plane exports the per-replica informer lag
+  as a metric. If it proves to matter, a later protocol minor adds the
+  highest informer `resourceVersion` the rendering saw, and the agent refuses
+  to go backwards for a short window after a reconnect.
 
 ### 4.3 Session flow
 
@@ -838,26 +862,45 @@ change. The same value feeds the `config_hash` metric.
 
 With that, `nginx.conf` bytes change exactly when a reload-relevant input
 changes, and `Snapshot.id` (a hash over the manifest) is equal across replicas
-for equal informer state. **Assumption, proven in PR 3:** the hash covers
-every field `Configuration.Equal` compares outside the cleared parts. PR 3 adds
-a test that mutates each such field and asserts that the checksum changes, and
-a test that renders twice with only endpoint changes and asserts identical
-bytes.
+for equal informer state. **Assumptions, proven by tests in the PR that adds
+the checksum (section 10):**
 
-On the agent, a snapshot is applied in today's order:
+- the hash covers every field `Configuration.Equal` compares outside the
+  cleared parts: a test mutates each such field and asserts that the
+  checksum changes;
+- no byte of `nginx.conf` depends on a cleared part. The template is rendered
+  from the full `pcfg`, and `buildProxyPass` receives `$all.Backends` and
+  reads `backend.SSLPassthrough` (`template.go` ~:753). A test therefore
+  mutates everything `IsDynamicConfigurationEnough` clears (backends with
+  their endpoints and per-backend settings, L4 endpoints, server
+  certificates), re-renders, and asserts identical bytes, not only for
+  endpoint changes. Any field the test finds is either moved into the
+  hashed part (it then forces a reload, as it must) or removed from the
+  template's inputs.
 
+On the agent, NGINX is started the way `Start()` does today, and a snapshot
+is applied in today's order:
+
+0. **At container start**, before any snapshot, the agent starts NGINX with
+   the image's minimal `nginx.conf` (`rootfs/etc/nginx/nginx.conf`, kept in
+   the image at a read-only path and copied to the writable
+   `/etc/nginx/nginx.conf` on start), exactly as `NGINXController.Start`
+   does (`nginx.go` ~:306). So the first apply of every pod is `nginx -t`
+   plus `nginx -s reload`, the first two lines of every recorded `calls.txt`,
+   and never a start with the rendered file.
 1. Fetch missing blobs and verify every sha256.
 2. Write every file whose hash changed: temp file in the same directory, then
    `rename`, with the mode from the manifest. These are the files the store
    writes during parsing today; they are written before `nginx -t`, as now.
    `cfg.json` and `opentelemetry.toml` are also written before `nginx -t`, as
    `OnUpdate` does today (`nginx.go` ~:695-705).
-3. If `reload_key` differs from the applied one, or NGINX is not running:
+3. If `reload_key` differs from the applied one (on the first apply the
+   applied one is empty):
    1. write `nginx.conf` to `$TMPDIR/nginx/nginx-cfg<random>`, the same
       pattern as `testTemplate`, so the golden normalisation still applies;
    2. run `nginx -c <tmp> -t`. On failure: keep the old `nginx.conf`, report
       `NGINX_TEST_FAILED` with the output, and stop;
-   3. write `/etc/nginx/nginx.conf`, then start NGINX or run
+   3. write `/etc/nginx/nginx.conf`, then run
       `nginx -c /etc/nginx/nginx.conf -s reload`;
    4. with `worker-serial-reloads`, wait for the worker count by reading
       `/proc`, not by `/bin/sh -c "pgrep worker | wc -l"` as
@@ -874,22 +917,42 @@ On the agent, a snapshot is applied in today's order:
 Two kinds of state are kept apart in the control plane:
 
 - **Rendered state**, per replica and per IngressController: `runningConfig`
-  and the last snapshot. It advances when the replica renders, as
-  `runningConfig` advances after `OnUpdate` today; it does not wait for acks,
-  because a replica may hold none, some or all streams of an
-  IngressController.
+  and the last snapshot. It advances when the replica renders; it does not
+  wait for acks, because a replica may hold none, some or all streams of an
+  IngressController. This differs from today, where `runningConfig` advances
+  only after the Lua POSTs succeeded (`controller.go` ~:270-279), so that the
+  next sync retries a failed apply. That retry moves to the agent (below).
 - **Apply status**, per pod: the last `ApplyResult` of each stream the replica
-  holds, exported as metrics and Events. It never feeds the rendering.
+  holds, exported as metrics and Events. It never feeds the rendering, so a
+  registered (or compromised) agent cannot make the control plane re-render
+  by reporting failures.
 
-When an agent reports `NGINX_TEST_FAILED` or `RELOAD_FAILED`, the replica that
-holds its stream does what `syncIngress` does on an `OnUpdate` error today: it
-records the error, increments the reload error count, emits a Warning `RELOAD`
-Event (now on the reporting data plane pod) and resets its `runningConfig` for
-that IngressController, so the next sync re-renders and re-sends with the same
-rate limit. A partial failure (some pods of one IngressController fail, others
-apply) is reported per pod: pods that failed keep their previous
-configuration and stay Ready, the others run the new one, and the
-IngressController's apply status metric shows the split. `nginx -t` is
+**Retries are owned by the agent**, per phase:
+
+- `BLOB_FAILED`, `RELOAD_FAILED` and `DYNAMIC_FAILED` can be transient. The
+  agent keeps retrying the newest snapshot it holds, with exponential backoff
+  and jitter (1 s to 30 s), until it is applied or a newer snapshot replaces
+  it. A `DYNAMIC_FAILED` attempt is one run of today's inner backoff
+  (`DynamicConfigurationRetries`, factor 1.3); the next attempt re-posts only
+  the bodies whose hash still differs from the applied one. Each failed
+  attempt is reported. The snapshot id does not change, so the control plane
+  sends nothing and other pods are not involved.
+- `NGINX_TEST_FAILED` is deterministic for one image, one set of facts and
+  one snapshot, so the agent does not retry the same snapshot. It keeps the
+  old configuration and waits for the next snapshot. Today the unadvanced
+  `runningConfig` makes every later sync re-run `nginx -t`; after the split
+  the next snapshot (the next change of anything in the view) is tested
+  again, and it still contains the failing part, because rendered state
+  includes it. The outcome is the same; only the repeated `nginx -t` runs on
+  syncs with no change disappear. The reload count (G5) is unchanged.
+
+The replica that holds the stream of a failing pod records the error, emits a
+Warning `RELOAD` Event on the reporting data plane pod and updates the
+IngressController's apply status metric. It does not touch `runningConfig`.
+The reload counters themselves are the agent's (5.5). A partial failure (some
+pods of one IngressController fail, others apply) is reported per pod: pods
+that failed keep their previous configuration and stay Ready, the others run
+the new one, and the apply status metric shows the split. `nginx -t` is
 deterministic for one image and one set of facts, so a partial failure points
 at differing images or facts, and the Event says so.
 
@@ -948,15 +1011,25 @@ The agent's work comes from today's process plus the protocol above:
 - run the SSL passthrough listener (`setupSSLProxy` and `tcpproxy`, today in
   the controller process) when `runtime.ssl_passthrough` is set. That code
   handles client traffic, so it belongs in the data plane;
-- run the GeoIP download when configured (6.4), and reload locally when GeoIP
-  files change, as the file watchers in `NewNGINXController` do today;
+- run the GeoIP download when configured, and report which databases are
+  present (6.4);
 - in the chroot image, run the syslog relay (`cmd/nginx/logger.go`) and report
   `chroot: true`;
-- serve `/healthz` and `/metrics` on the health port (10254 by default,
-  unchanged). Liveness means the NGINX master is alive and
-  `/is-dynamic-lb-initialized` answers 200, as `checker.go` does today.
-  Readiness additionally requires that a snapshot has been applied at least
-  once;
+- serve the probes and `/metrics` on the health port (10254 by default,
+  unchanged):
+  - **`/healthz` (readiness)**: today's `checker.go` check (NGINX master
+    alive, `/is-dynamic-lb-initialized` answers 200) plus "a snapshot,
+    received or restored (3.9), has been applied at least once". The path is
+    unchanged, so existing `readinessProbe` values keep working;
+  - **`/livez` (liveness, new)**: the NGINX master is alive and the agent's
+    main loop is responsive. It does not depend on a snapshot or on the
+    control plane. Today's chart points `livenessProbe` at `/healthz` too,
+    which after the split would restart every new pod in a loop while the
+    control plane is down; in split mode the chart points `livenessProbe` at
+    `/livez`, and a user-supplied `livenessProbe` on `/healthz` gets a NOTES
+    warning. Today the same probe restarts a controller that cannot sync
+    (no `/is-dynamic-lb-initialized` with the image's minimal config); that
+    case becomes "not Ready" instead of "restarted";
 - report the apply result for every snapshot.
 
 ### 5.2 What the agent must not have
@@ -1486,9 +1559,12 @@ fixtures and the same `golden/` directories:
    - a certificate-only Secret update (servers POST only, plus the new PEM
      file);
    - an Ingress change that needs a reload;
-   - a failing `nginx -t` (stub exits 1; `calls.txt` shows no reload and
-     `runningConfig` is not advanced);
-   - a failing Lua POST (retries);
+   - a failing `nginx -t` (stub exits 1; `calls.txt` shows no reload, and
+     the next step re-tests: today because `runningConfig` is not advanced,
+     after the split because the next snapshot still carries the failing
+     part, 4.6);
+   - a failing Lua POST (retries; a later step shows the body posted again:
+     today by the next sync, after the split by the agent's retry);
    - `--enable-ssl-passthrough` (passthrough backends recorded);
    - `ssl-session-ticket-key` and `ssl-dh-param`.
 
@@ -1512,8 +1588,13 @@ fixtures and the same `golden/` directories:
      checksum-line cases from 3.7 and 4.6);
    - a reconnect with a matching `AppliedState` sends nothing, so
      `calls.txt` records `# nothing sent to NGINX`;
-   - an agent restart with NGINX still running reloads nothing and resends
-     the three bodies.
+   - a container restart with the persisted state of 3.9 and the control
+     plane unreachable: `calls.txt` records the same first apply as a fresh
+     pod (`nginx -t`, reload, the three bodies) from the persisted snapshot;
+     when the control plane then sends the same snapshot, nothing is sent
+     to NGINX;
+   - a persisted state with a corrupted body is ignored, and the pod waits
+     for the control plane.
 4. **Two IngressControllers.** A new fixture with two registry entries in
    different namespaces:
    - each entry's artefacts must equal a single-controller run of only its
