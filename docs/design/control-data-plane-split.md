@@ -2025,7 +2025,8 @@ sending `ValidateResult` is refused. Path traversal in a manifest
 ### 9.3 Enabling the pending security specs, and the deferred notes from PR #2
 
 The specs switch from `PDescribe` to `framework.IngressNginxDescribe` in
-PRs 8 and 9.
+PRs 8 and 9, for the split CI column only (section 10, spec gating); spec
+2's cross-IngressController half lands in PR 10.
 
 Framework changes:
 
@@ -2138,19 +2139,38 @@ green. The default stays `legacy` until PR 11.
 | --- | --- | --- | --- |
 | 1 | goldens: close the gaps | fixtures and steps from 9.1 item 1; admission golden; README | goldens recorded on today's code |
 | 2 | file sink | `FileSink` interface; replace direct writes in `ssl`, `auth`, `store`, `nginx.go` (6.3); local implementation | goldens unchanged |
-| 3 | `DataPlane` interface | split `NGINXController` into model/render (`syncIngress` builds a `Snapshot` value) and `DataPlane.Apply` (local implementation holding `testTemplate`, the reload, `configureDynamically` IO, the stream send); host facts behind an interface; `reload_key`; persisted fake certificate | goldens unchanged (`local`) |
-| 4 | agent library + in-process transport | `pkg/apis/dataplane/v1` proto, `internal/dataplane/agent` (apply algorithm 4.6, managed roots, metrics computation); legacy binary wired through it | goldens for `local` and `inproc`; snapshot assertions |
+| 3 | `DataPlane` interface | split `NGINXController` into model/render (`syncIngress` builds a `Snapshot` value) and `DataPlane.Apply` (local implementation holding `testTemplate`, the reload, `configureDynamically` IO, the stream send); host facts and the zone behind an interface; the deterministic checksum line and `reload_key` as a render option, **off** in legacy mode | goldens unchanged (`local`); the two checksum tests of 4.6 with the option on |
+| 4 | agent library + in-process transport | `pkg/apis/dataplane/v1` proto, `internal/dataplane/agent` (apply algorithm 4.6 with start order, retries and persisted state, managed roots, metrics computation); legacy binary wired through it | goldens for `local` and `inproc`; snapshot assertions with the checksum option on and the goldens' static fake certificate injected into both instances |
 | 5 | move data-path code | SSL passthrough listener, socket/process/status collectors, healthz, chroot logger, GeoIP download, `/proc`-based worker wait → agent package; legacy binary still one process | goldens; e2e unchanged |
-| 6 | gRPC transport + identity | server (mTLS, TokenReview, bound claims, implicit registry entry, token expiry, blob service), client, cert generation; `cmd/dataplane` becomes the agent binary | goldens `grpc`; interceptor table test (9.2) |
+| 6 | gRPC transport + identity | server (mTLS, TokenReview, bound claims, implicit registry entry, token expiry, blob service), client; the `certs` subcommand with the profile of 4.5; per-entry fake certificates from a Secret (3.7), split mode only; `cmd/dataplane` becomes the agent binary | goldens `grpc`; interceptor and certificate table tests (9.2) |
 | 7 | images | distroless control plane image; data plane image with the agent; chroot variant | image build CI; e2e still legacy |
-| 8 | chart + e2e framework, split mode (opt-in) | values from 8.2, RBAC, NetworkPolicies, agent TLS Secret + Role; framework deploys split; specs 1 and 2 enabled; deferred notes 1, 2, 5, 6 | e2e split column (non-blocking) |
-| 9 | admission | validator role, pool, placeholders, `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled; notes 3, 4 | spec 3; admission golden |
-| 10 | many IngressControllers | registry ConfigMap, shared informers + per-entry views (3.5), scope enforcement (6.2), per-entry status/events | two-entry golden fixture; two-tenant e2e; memory check |
+| 8 | chart + e2e framework, split mode (opt-in) | values from 8.2 (two-step switch, routing of `customTemplate` and `extra*`), bootstrap Job, RBAC of 8.2 bound only to the control plane, NetworkPolicies, agent TLS Secret + Role, `/livez`, shell-less `/wait-shutdown`, split static manifests; framework deploys split and moves the call sites of 9.4; specs 1 and 2 enabled for the split column only; deferred notes 1, 2, 5, 6 | e2e split column (non-blocking); legacy column unchanged |
+| 9 | admission | validator role, pool, placeholders, validator clean-up (7.4), `ValidateRequest`, fallback, metric; re-enable `nginx -t`; spec 3 enabled for the split column only; notes 3, 4 | spec 3; admission golden |
+| 10 | many IngressControllers | registry ConfigMap, shared informers + per-entry views (3.5), scoped getters (6.2), per-entry status/events, per-entry fake certificates; the "nothing of another IngressController" half of spec 2 | two-entry golden fixture; two-tenant e2e; memory check |
 | 11 | default flip | `split` default in the chart; e2e split column blocking; docs | full e2e |
 | 12 | remove legacy mode (next major) | delete the in-process wiring from `cmd/nginx`; legacy flags removed | — |
 
-PRs 2-5 are pure refactors under `legacy`. The riskiest one (PR 10) comes only
-after a single IngressController works end to end.
+PRs 2 and 5 are pure refactors under `legacy`. PRs 3 and 4 add split-only
+code paths that are off in legacy mode (the checksum option, the agent
+library behind the in-process transport), so legacy output and legacy RBAC
+do not change: in particular the persisted fake certificate and its Secret
+write permission arrive with the control plane (PRs 6 and 8) and are never
+granted to a pod that runs NGINX. The riskiest PR (10) comes only after a
+single IngressController works end to end.
+
+**Spec gating.** The split specs carry the `[Split]` tag already. When PRs 8
+and 9 switch them from `PDescribe` to `framework.IngressNginxDescribe`, the
+legacy CI column runs with a ginkgo skip on `[Split]` (they fail there by
+design: the legacy pod holds a token and runs nginx next to it), and the
+split column runs them. The skip stays until legacy mode is removed (PR 12).
+
+**What spec 2 proves when.** Before PR 10 there is only the implicit entry.
+PR 8 lands: no or wrong client certificate fails the handshake; the
+wrong-audience token is refused; a pod-bound token of a ServiceAccount
+without an entry gets `PermissionDenied`; the own pod-bound token gets its
+own snapshot. PR 10 adds a second entry and the assertion that the own
+token's snapshot holds nothing of the other IngressController (no other
+Secret bytes, ConfigMap data or endpoints).
 
 ## 11. Alternatives considered
 
