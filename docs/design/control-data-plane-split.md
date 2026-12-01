@@ -330,6 +330,7 @@ ingressControllers:
 validatorPools:
   - name: default
     serviceAccounts: [ingress-nginx/ingress-nginx-validator]
+    chroot: false                                # validators must report the same (7.4)
 ```
 
 Rules:
@@ -1173,7 +1174,7 @@ The agent's work comes from today's process plus the protocol above:
 
 - **Data plane image**: today's controller image (`rootfs/Dockerfile`: NGINX
   1.31.9 with the OpenResty patch set from `images/nginx`, Lua, modules) with
-  the agent binary in place of `nginx-ingress-controller`. The template is
+  the agent binary in place of the controller binary, at the same path. The template is
   not needed and can be dropped. There is also a chroot variant
   (`rootfs/Dockerfile-chroot`).
 - **Control plane image**: distroless static, holding only the control plane
@@ -1184,7 +1185,13 @@ The agent's work comes from today's process plus the protocol above:
   shell: `awaitWorkersReload`'s `sh -c pgrep` moves to `/proc`, and the
   `diff` exec in `OnUpdate` (`nginx.go` ~:724, used at `-v=2`) moves to the
   control plane as an in-process Go diff between the last and the new
-  rendering. This keeps the image change open for later.
+  rendering, and `/wait-shutdown` stops calling `bash -c pkill` (8.2). This
+  keeps the image change open for later.
+- **Entrypoint path.** The agent binary is installed at
+  `/nginx-ingress-controller` in the data plane image, so the chart's args,
+  the preStop hook and tooling that looks for that path keep working. It
+  keeps the binary's `cap_net_bind_service` file capability, which the SSL
+  passthrough listener needs.
 
 ### 5.4 Process and file layout inside the data plane container
 
@@ -1669,7 +1676,10 @@ Values keep their paths where the meaning is unchanged:
   and `kind` (Deployment/DaemonSet). In split mode these pods are the data
   plane. Their labels stay `app.kubernetes.io/component: controller`, so the
   LoadBalancer Service, PDB and NetworkPolicy selectors are unchanged.
-- **`controller.split.enabled`** (default `false`) switches modes.
+- **`controlPlane.enabled`** and **`controller.split.enabled`** (both
+  default `false`) switch modes in two steps (8.5): the first adds the
+  control plane next to the legacy pods, the second turns the controller
+  pods into data plane pods.
 - **`controlPlane.*`** (new): replicas, resources, image, PDB, nodeSelector,
   `agentTLS` (self-generated or cert-manager) and `registry` (inline entries
   for topology B).
@@ -1695,6 +1705,37 @@ them, using the table in 8.3, and passes unknown flags to the control plane
 with a NOTES warning.
 
 `controller.maxmindLicenseKey` goes to the agent (6.4).
+
+**Values that put things into pods.** This is where the token goal is
+decided for real installs:
+
+- **`controller.customTemplate`** mounts a ConfigMap at
+  `/etc/nginx/template`. Rendering moves, so in split mode the chart mounts
+  it into the **control plane** pod, whose template file watcher re-renders
+  on change as today (`nginx.go` ~:180). Left on the data plane it would be
+  silently ignored; the data plane image does not read a template. One
+  control plane has one template for every IngressController; per-entry
+  templates in topology B are open question 7.
+- **`controller.extraContainers`, `extraInitContainers`, `extraVolumes`,
+  `extraVolumeMounts`, `extraEnvs`, `extraModules` and `opentelemetry`**
+  stay on the data plane pods: they add modules, sidecars and files where
+  NGINX runs. New `controlPlane.extraVolumes`, `extraVolumeMounts`,
+  `extraEnvs` and `extraContainers` cover the control plane. These values
+  are also the user's way to put a token back next to NGINX (a sidecar with
+  automount, an env from a Secret, a token volume). Spec 1 checks every
+  container, init container, env and volume of the pod; the chart's
+  defaults must pass it, and user additions are documented as the user's
+  responsibility. The chart forces `automountServiceAccountToken: false` on
+  the data plane pod, which also covers added containers, but not explicit
+  token volumes.
+- **`controller.lifecycle.preStop`** defaults to `/wait-shutdown`, which
+  today runs `bash -c "pkill -SIGTERM -f nginx-ingress-controller"`
+  (`cmd/waitshutdown/main.go` ~:29). In the data plane image the agent keeps
+  the entrypoint path `/nginx-ingress-controller` (5.3), so the default keeps
+  working, but `/wait-shutdown` is changed not to need a shell: it reads the
+  agent's pid file (`/tmp/nginx/agent.pid`), sends SIGTERM and waits for
+  NGINX to exit, as today. User-defined `preStop` hooks that use a shell
+  keep working only while the image has one (5.3).
 
 `serviceAccount.automountServiceAccountToken` is ignored for data plane pods
 in split mode: the chart forces `false`. The data plane's ServiceAccount gets
@@ -1778,6 +1819,15 @@ Agent:
 The agent refuses API and watch flags with a clear error, so a copied
 argument list fails loudly instead of being ignored.
 
+Flags not listed above:
+
+- control plane: `--annotations-prefix` and `--enable-annotation-validation`
+  (parser globals, control-plane-wide, 3.5), `--enable-ssl-chain-completion`
+  (builds certificate content), `--sync-period` (informer resync),
+  `--status-update-interval`, `--certificate-authority` (API client);
+- agent: `--health-check-timeout` (its probes);
+- both, each for its own listener: `--healthz-host`, `--profiler-address`.
+
 Deprecated in split mode and removed with legacy mode: none of the
 user-facing flags. Only `NGINX_BINARY` and the hidden test flags move to the
 agent.
@@ -1798,28 +1848,87 @@ agent.
 
 ### 8.5 Upgrade path for an existing install
 
+A single `helm upgrade` that rebinds RBAC, flips the webhook and rolls the
+pods at once is not safe: Helm applies the RBAC change immediately, while the
+legacy pods still serve and roll, so they lose their watches and the Lease and
+serve a frozen configuration until replaced; the webhook Service would point
+at control plane pods that may not be Ready, and with `failurePolicy: Fail`
+that blocks every Ingress write. The migration is therefore two steps, and
+no binding moves:
+
+- **The control plane takes over the existing ServiceAccount** (today's
+  `ingress-nginx`, with today's ClusterRole and Role bindings, extended by
+  the new rules of 8.2). The data plane gets a **new** ServiceAccount
+  (`<fullname>-data-plane`) with no RBAC.
+- **One Lease.** The control plane uses the same `--election-id` in the same
+  namespace as the legacy controller, so while both run there is exactly one
+  leader among all of them and one status writer.
+
+Steps:
+
 1. Upgrade to a release with split support. Legacy mode is the default, so
    nothing changes.
-2. Set `controller.split.enabled=true` and run `helm upgrade`. The chart:
-   1. creates the control plane Deployment and its Service, the validator
-      Deployment, and the agent TLS Secret and Role;
-   2. rebinds the ClusterRole to the control plane ServiceAccount;
-   3. points the webhook Service at the control plane pods;
-   4. rolls the controller pods into data plane pods (same name, labels and
-      Service).
+2. **Add the control plane:** `controlPlane.enabled=true`. The bootstrap Job
+   creates the PKI (4.5); the chart adds the control plane Deployment and
+   Service, the validator Deployment and the new RBAC rules. The legacy pods
+   keep their ServiceAccount, RBAC, webhook and traffic. Wait until the
+   control plane is Ready (the chart's NOTES print the command).
+3. **Switch the data plane:** `controller.split.enabled=true`. The controller
+   pods roll into data plane pods (same name, labels and Service, new
+   ServiceAccount). Each new pod becomes Ready only after its first
+   snapshot, from a control plane that is already Ready, so the rolling
+   update does not drop traffic. Reloads: one per new pod, as on any
+   rollout today. The webhook Service now selects the control plane pods,
+   which have been Ready since step 2.
+4. **Rollback** of step 3 rolls the data plane pods back into legacy pods
+   with the original ServiceAccount, whose bindings never moved; the webhook
+   returns to them. Rollback of step 2 removes the control plane.
 
-   New data plane pods become Ready only after their first snapshot, so the
-   rolling update waits for the control plane and does not drop traffic.
-   Reloads: one per new pod, as on any rollout today.
-3. Roll back with `helm rollback`. The legacy pods come back with the
-   ClusterRole.
+A fresh install sets both values at once; nothing is migrated, and the data
+plane pods wait for the control plane.
+
+During step 2 the legacy pods, which run NGINX, hold the control plane's
+ServiceAccount and could read the new PKI Secrets (as they can read every
+Secret today). The release notes recommend one agent CA rotation after
+step 3 (`controlPlane.agentTLS.rotateOnce=true`, run by the bootstrap Job).
+
+**Static manifests.** `deploy/static/provider/*` are generated from the chart
+(`hack/generate-deploy-scripts.sh`). Each provider gains a `split/`
+directory with two files that map to steps 2 and 3: `control-plane.yaml`
+(bootstrap Job as a plain Job, control plane, validator, RBAC) and
+`data-plane.yaml` (the data plane Deployment, its ServiceAccount, the agent
+TLS Secret and Role, the webhook Service change). They are applied in that
+order, with the same wait in between.
+
+**DaemonSet installs** (`controller.kind=DaemonSet`) roll node by node with
+the DaemonSet's `maxUnavailable`; each new pod waits for its first snapshot
+as above.
+
+**`hostNetwork` installs.** The data plane pod shares the node's network
+namespace, so the Lua ports on `127.0.0.1` are reachable from the node, as
+today. The agent resolves the control plane Service through
+`dnsPolicy: ClusterFirstWithHostNet`, which the chart already sets with
+`hostNetwork`. NetworkPolicy does not select host-network sources by
+namespace, so with `controller.hostNetwork` the chart admits the agent port
+from any source (or from `controlPlane.networkPolicy.agentSourceCIDRs` when
+set); mTLS and the token still apply.
 
 The release notes must say:
 
-- the data plane ServiceAccount loses its RBAC, so tooling that uses the
-  controller pod's token breaks;
-- `kubectl exec` into the controller container still works, but
-  `/dbg`-style API access does not;
+- the data plane runs under a new ServiceAccount without RBAC, so tooling
+  that uses the controller pod's token breaks;
+- `kubectl exec` into the controller container still works, and `/dbg`
+  keeps working there: it only calls the local Lua status endpoints
+  (`cmd/dbg/main.go`, `nginx.NewGetStatusRequest`). The `kubectl
+  ingress-nginx` plugin's `backends`, `certs`, `conf` and `general` commands
+  use `/dbg` and keep working; its `logs` command shows the agent's log, and
+  sync and rendering messages are now in the control plane pod's log; its
+  `lint` check for `/nginx-ingress-controller` keeps matching, because the
+  data plane image keeps the entrypoint path (5.3);
+- the controller's own `/metrics` families split between the data plane pod
+  and the control plane pod (5.5), and `ssl_expire_time_seconds` is exported
+  by every data plane pod;
+- `livenessProbe` moves to `/livez` (5.1);
 - custom templates calling `getenv` need `--template-env`.
 
 ## 9. Testing
