@@ -197,7 +197,7 @@ flowchart LR
   subgraph platform["platform namespace"]
     CP["control plane pods<br/>(store, model, template,<br/>admission webhook, status,<br/>leader election)<br/>API token: yes, nginx: no"]
     VAL["validator pods<br/>(agent in validator role + nginx -t)<br/>API token: no"]
-    SVC[["Service ingress-nginx-control-plane<br/>gRPC :8443 (mTLS)"]]
+    SVC[["Service ingress-nginx-control-plane<br/>gRPC :9443 (mTLS)"]]
     WH[["webhook Service :443"]]
   end
   subgraph tenantA["namespace team-a"]
@@ -286,7 +286,11 @@ Pod spec of the data plane:
   mounted read-only at `/var/run/secrets/ingress-nginx/agent`. This is the
   "exactly one projected token for the agent audience" that spec 1 counts;
 - the agent client TLS Secret, mounted at `/var/run/secrets/ingress-nginx/tls`;
-- `emptyDir`s for the paths the agent writes: `/etc/ingress-controller/{ssl,auth,telemetry}`,
+- `emptyDir`s for the paths the agent writes: one for all of
+  `/etc/ingress-controller` (the agent creates `ssl`, `auth` and `telemetry`
+  in it at start; `tickets.key` lies directly in that directory and must
+  survive a container restart like the other files, 3.9; the GeoIP volume,
+  when used, is mounted over `geoip/` inside it, 6.4),
   `/tmp/nginx`, and `/etc/nginx/nginx.conf` plus `/etc/nginx/lua/cfg.json`
   through a writable overlay directory. The exact volume layout is decided in
   PR 7. The image already chowns these directories (`rootfs/Dockerfile`);
@@ -297,7 +301,8 @@ layout (no API token, one projected agent token), with the agent started in
 `--role=validator` and the hardening of 7.4 (read-only root filesystem,
 egress only to the control plane). One difference in the security context:
 the validator's agent runs as uid 0 with every capability dropped except
-`SETUID`, `SETGID`, `KILL` and `NET_BIND_SERVICE`, and runs `nginx -t` as
+`SETUID`, `SETGID`, `KILL`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE` and
+`FOWNER` (plus `SYS_CHROOT` in a chroot pool), and runs `nginx -t` as
 uid 101, so the
 process that handles a hostile candidate cannot signal the agent or read its
 token and client key (7.4). The data plane keeps today's uid 101 for both.
@@ -360,10 +365,24 @@ Rules:
 - Only the platform administrator writes the registry. It lives in the control
   plane namespace, which tenants cannot write. Nothing the agent sends (its
   hello, labels, pod annotations) can add an entry or widen a scope.
-- An identity maps to at most one IngressController, and a controller class
-  value to at most one IngressController. The control plane rejects a registry
-  that breaks either rule and keeps the previous one, with an event and a
-  metric.
+- An identity maps to at most one IngressController, and no Ingress can be
+  matched by the class settings of two entries. `store.GetIngressClass`
+  matches an Ingress three ways (`store.go` ~:1066): by
+  `spec.ingressClassName` (then by the IngressClass's `spec.controller`, or
+  by its name when `byName` is set), by the `kubernetes.io/ingress.class`
+  annotation against `ingressClass`, and, with `watchWithoutClass`, any
+  Ingress without a class. So across all entries, the implicit one included:
+  `class.controller` values are unique, `class.ingressClass` values are
+  unique (this covers both the annotation and the `byName` match), and at
+  most one entry sets `watchWithoutClass: true`. The control plane rejects a
+  registry that breaks any of these rules and keeps the previous one, with an
+  event and a metric. One collision depends on cluster objects, not on the
+  registry: a `byName` entry whose `ingressClass` names an IngressClass whose
+  `spec.controller` is another entry's `class.controller`. IngressClasses
+  change after the registry is loaded, so the control plane checks this on
+  every IngressClass event; such an IngressClass is served by neither entry
+  (its Ingresses are treated as unmatched) and gets a Warning Event until
+  the administrator resolves it.
 - **Single IngressController installs** (what the upstream chart does today)
   need no registry. The control plane builds one implicit entry from today's
   flags, and the data plane's ServiceAccount comes from a new flag,
@@ -451,9 +470,10 @@ pins them because of that:
 | CPU count (cgroup-aware) for `worker-processes` | `config.go` ~:844, `template/configmap.go` ~:403 via `pkg/util/runtime.NumCPU` |
 | `RLIMIT_NOFILE` for `max-worker-open-files` | `rlimitMaxNumFiles` (`util.go` ~:90), used in `generateTemplate` ~:540 |
 | `net.core.somaxconn` for `backlog=` | `sysctlSomaxconn` (`util.go` ~:79) |
-| IPv6 support | `ing_net.IsIPv6Enabled()` in `NewNGINXController` |
+| IPv6 support | `ing_net.IsIPv6Enabled()` in `NewNGINXController`, and again in `ReadConfig` (`template/configmap.go` ~:450), which sets `DisableIpv6DNS` from it unconditionally while the store parses the controller ConfigMap; after the split that runs in the control plane, so rendering overrides `DisableIpv6DNS` on its per-key copy of the backend configuration with `!facts.ipv6`, the same way it handles GeoIP below |
 | resolvers | `dns.GetSystemNameServers()` (`/etc/resolv.conf`) in `NewNGINXController` |
 | chroot | `os.Stat("/chroot")` in `cmd/nginx/main.go` ~:152 |
+| syslog relay address (chroot) | `--internal-logger-address`, rendered as `syslog:server=<address>` for the default access and error log paths in `generateTemplate` (`nginx.go` ~:600-607); the relay itself (`cmd/nginx/logger.go`) runs next to NGINX, in the agent; as a fact the control plane accepts only a loopback `host:port` |
 | Lua status/stream ports | `nginx.StatusPort`, `nginx.StreamPort` (flags `--status-port`, `--stream-port`) |
 | `getenv` template function | `template.go` funcMap: `os.Getenv` of the rendering process |
 | GeoIP databases present | `nginx.GeoLite2DBExists` (`maxmind.go` ~:69) fills `MaxmindEditionFiles` from `/etc/ingress-controller/geoip/`; `store.setConfig` turns `use-geoip2` off when they are missing (`store.go` ~:1229) |
@@ -528,10 +548,28 @@ they must.
 zone per sync (the annotation parsing is cached in the view; the per-zone
 part is the endpoint selection), so an IngressController spread over three
 zones costs three models and three backends bodies per change instead of
-one. The zone affects only what `IsDynamicConfigurationEnough` clears, so
-`nginx.conf`, `reload_key` and the servers body are equal across zones for
-equal facts; a test in PR 3 asserts it. A second facts hash costs one more
-template rendering per reload-relevant change.
+one. Usually the zone affects only what `IsDynamicConfigurationEnough`
+clears, so `nginx.conf`, `reload_key` and the servers body are equal across
+zones for equal facts. **Not always:** zone-filtered selection can leave a
+zone with no endpoint while others have some (`endpointslices.go`
+~:118-170). With `topology-mode: auto` there is no fallback to other zones;
+with `trafficDistribution` the fallback applies only when no endpoint, ready
+or not, is hinted for the zone, so a zone whose hinted endpoints are all
+not ready is also empty. Two places of `getConfiguration` then
+change what the template renders: `getStreamServices` drops a TCP/UDP
+service with no endpoints (`controller.go` ~:574), which removes its
+`server` block, and `getBackendServers` switches a location to its custom
+default backend (`location.Backend`, `DefaultBackendUpstreamName`,
+~:952-976) when the upstream has no endpoints. That is why the rendering is
+kept per (zone, facts hash) and never shared across zones: each zone's
+`nginx.conf` and `reload_key` are computed from that zone's model, and a
+zone that loses its last endpoint of such a Service reloads only its own
+pods, as a single controller in that zone reloads today. The PR 3 test
+asserts both cases: equal renderings across zones when every zone has
+endpoints, and a differing `nginx.conf` only for the empty zone otherwise.
+A second facts hash costs one more template rendering per reload-relevant
+change; a second zone costs one more only when its model differs in a
+reload-relevant field.
 
 `getenv`: the stock template does not call it, but custom templates may. In
 split mode the function reads from an allowlisted map the agent reports
@@ -713,6 +751,7 @@ message HostFacts {
   int32 stream_port = 8;            // Lua stream configuration port (10247)
   map<string, string> template_env = 9;
   repeated string geoip_databases = 10;  // edition files present in /etc/ingress-controller/geoip (6.4)
+  string internal_logger_address = 11;   // chroot only: the agent's syslog relay (--internal-logger-address), rendered into access_log/error_log
   // No zone: the control plane derives it from the pod's node (3.6).
 }
 
@@ -780,6 +819,15 @@ message Metadata {
   repeated string hosts = 3;            // SetHosts
   repeated string ingresses = 4;        // namespace/name, for RemoveMetrics
   string configuration_checksum = 5;    // ConfigSuccess(hash)
+  repeated ServerCertificate certificates = 6;  // SSL metrics (5.5)
+}
+
+message ServerCertificate {             // one per server with a certificate, as SetSSLInfo iterates today
+  string host = 1;                      // server.Hostname only: no aliases, no www-redirects
+  string certificate_uid = 2;           // key into the servers body's certificates map
+  string secret_name = 3;               // SSLCert.Name
+  string namespace = 4;                 // SSLCert.Namespace
+  string identifier = 5;                // SSLCert.Identifier(), for RemoveMetrics
 }
 
 message ApplyResult {
@@ -1336,11 +1384,12 @@ The paths stay those of today, so `nginx.conf` does not change:
 /etc/nginx/nginx.conf             written by the agent (rename)
 /etc/nginx/lua/cfg.json           written by the agent
 /etc/nginx/lua/**/*.lua           image
-/etc/ingress-controller/ssl/      PEM, CA, CRL, dhparam (emptyDir)
-/etc/ingress-controller/auth/     htpasswd / auth-map files (emptyDir)
-/etc/ingress-controller/telemetry opentelemetry.toml (emptyDir)
-/etc/ingress-controller/geoip/    GeoIP databases (volume or download)
-/etc/ingress-controller/tickets.key
+/etc/ingress-controller/          one emptyDir for everything below except geoip/
+/etc/ingress-controller/ssl/      PEM, CA, CRL, dhparam
+/etc/ingress-controller/auth/     htpasswd / auth-map files
+/etc/ingress-controller/telemetry opentelemetry.toml
+/etc/ingress-controller/geoip/    GeoIP databases (volume mounted over it, or download into the emptyDir)
+/etc/ingress-controller/tickets.key  ssl-session-ticket-key (template path, unchanged)
 /tmp/nginx/                       nginx.pid, agent.pid, nginx -t temp files, prometheus-nginx.socket
 /tmp/nginx/applied/               last applied manifest, nginx.conf and Lua bodies (3.9)
 /var/run/secrets/ingress-nginx/agent/token   projected token (read-only)
@@ -1357,7 +1406,7 @@ existing ServiceMonitors, dashboards and alerts keep working:
 | Lua monitor socket (`nginx_ingress_controller_requests`, `..._request_duration_seconds`, ...) — `SocketCollector` (`socket.go` ~:103) | controller | agent (the socket is local to NGINX) |
 | `nginx_ingress_controller_nginx_process_*`, stub_status (`process.go`, `nginx_status.go`) | controller | agent |
 | `..._config_last_reload_successful`, `..._config_last_reload_successful_timestamp_seconds`, `..._config_hash`, `..._success`/`..._errors` (reload counts) | controller | **agent only** (it reloads); the control plane keeps no reload counter |
-| `..._ssl_expire_time_seconds`, `..._ssl_certificate_info` | controller, `ssl_expire_time_seconds` from the **leader only** (`metric/main.go` ~:172-175) | agent, from the servers body it applied, on **every** data plane pod (see below) |
+| `..._ssl_expire_time_seconds`, `..._ssl_certificate_info` | controller, `ssl_expire_time_seconds` from the **leader only** (`metric/main.go` ~:172-175) | agent, from `Metadata.certificates` plus the PEM it names in the servers body, on **every** data plane pod (see below) |
 | `..._admission_*` | controller | control plane |
 | `..._leader_election_status` | controller | control plane |
 | orphan ingress metrics | controller | control plane |
@@ -1397,15 +1446,27 @@ Reload counters are the agent's and count it at once.
 **Change in SSL expiry metrics.** Today `ssl_expire_time_seconds` is exported
 only by the leader, so with N replicas there is one series per certificate.
 After the split every data plane pod exports it, so there are N series per
-certificate, differing in `controller_pod`. Alerts that use `min` or `max`
+certificate, differing in the scrape target labels (`pod`, `instance`);
+these two families carry no `controller_pod` label today
+(`collectors/controller.go`), and the agent adds none.
+
+The servers body alone is not enough to build them: it maps every hostname,
+including aliases and redirect sources, to a certificate uid and holds the
+PEM, but has no Secret name or namespace. The control plane therefore sends
+`Metadata.certificates`, one entry per primary server with a certificate,
+exactly the servers `SetSSLInfo`/`SetSSLExpireTime` iterate today. The agent
+parses the PEM that `certificate_uid` points to for the expiry, issuer,
+serial and key algorithm, and takes `host`, `secret_name` and `namespace`
+from the entry, so the labels are today's. Alerts that use `min` or `max`
 by `host` keep working; alerts or dashboards that use `count` or `sum` over
 the family change, and the release notes say so. The alternative, exporting
 it from the control plane leader, would move it out of the data plane
-ServiceMonitor and change its `controller_pod` label, which breaks more.
+ServiceMonitor and change its scrape target labels, which breaks more.
 
 `RemoveMetrics(ingresses, certificates)` and `SetHosts` are computed by the
-agent, from the difference between the applied and the new `Metadata`, and
-from the hostnames of the servers body. `--metrics-per-host`,
+agent, from the difference between the applied and the new `Metadata`
+(`ingresses`, `hosts`, and the `identifier`s of `certificates`).
+`--metrics-per-host`,
 `--metrics-per-undefined-host`, `--report-status-classes`, the buckets flags
 and `--exclude-socket-metrics` become agent flags.
 
@@ -1572,7 +1633,18 @@ they are **not** shipped over gRPC. Two supported ways to provide them:
   tenant pods.
 - **Agent download (compatible with today).** `--maxmind-license-key`,
   `--maxmind-mirror` and `--maxmind-retries-*` become agent flags with
-  today's behaviour (`DownloadGeoLite2DB`, `maxmind.go` ~:86). The license key
+  today's behaviour (`DownloadGeoLite2DB`, `maxmind.go` ~:86).
+  `DownloadGeoLite2DB` downloads exactly the editions in
+  `nginx.MaxmindEditionIDs`, so `--maxmind-edition-ids` is **both** a control
+  plane flag (rendering) and an agent flag (download). The chart has no
+  value for it today (it comes through `controller.extraArgs`), so the
+  `extraArgs` routing of 8.2 passes it to both sides; a tenant-only
+  release sets it to its registry entry's `maxmindEditionIDs`. When an
+  entry's list names an edition that an agent's `geoip_databases` fact
+  lacks, the control plane renders that agent's key without it, as today's
+  `store.setConfig` does for missing files, and emits a Warning Event on the
+  pod naming the missing editions, so a mismatch is visible instead of
+  silently turning GeoIP off. The license key
   then lives in the data plane pod, from a Secret mounted as an environment
   variable by the chart. Today it is already in the pod next to NGINX, so
   this is no regression. It is a credential with value outside the cluster,
@@ -1667,7 +1739,8 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   annotation or snippet can break, with two exceptions:
   - **chroot** changes paths, so a validator pool has a `chroot` field in
     the registry, a validator whose `Hello` disagrees is refused into it,
-    and an entry whose data plane uses the chroot image names a chroot pool;
+    and an entry whose data plane uses the chroot image names a chroot pool
+    (how a chroot validator runs `nginx -t` is under "Chroot pools" below);
   - **GeoIP**: if the validator has no databases, GeoIP directives are not
     rendered and not tested.
 
@@ -1724,7 +1797,22 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
        whether an object exists. The entry's parser settings
        (`allow-snippet-annotations`, `annotations-risk-level`, the word
        blocklist) still apply, because they run in the control plane and are
-       not sent. The validator then holds what the caller sent plus these
+       not sent. So do the two checks of today's `CheckIngress` that are not
+       rendering: `strict-validate-path-type` (`controller.go` ~:375) is
+       read from the entry's ConfigMap, not from `config.NewDefault()`
+       (whose value is `true`), so an install that turned it off does not
+       start rejecting paths; and `checkOverlap` (~:428) runs in the control
+       plane against the entry's real Ingresses, so duplicate host/path
+       Ingresses are still rejected on a default install (the overlap case of
+       `test/e2e/admission/admission.go`). For an untrusted caller the
+       overlap error names only the host and path the caller sent, not the
+       other Ingress's namespace and name. What remains is one bit per probe
+       (is this host/path taken in this entry), which the same caller could
+       mostly learn by sending traffic to the host. It is not rate-limited,
+       because on a default install the API server itself is an untrusted
+       caller and a limit would fail bulk applies; installs that need to
+       close it configure a trusted caller and restrict the webhook port
+       (7.5). The validator then holds what the caller sent plus these
        items, none of them tenant configuration: the validator's own facts;
        the entry's listen ports, SSL passthrough and metrics switches from
        the registry (they shape the `listen` and Lua lines); the control
@@ -1762,7 +1850,9 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   - CA files become a placeholder CA;
   - CRLs become an empty CRL signed by the placeholder CA;
   - htpasswd and auth-map files become empty files;
-  - `tickets.key` becomes random bytes of the same length;
+  - `tickets.key` becomes random bytes of the same length (written into the
+    validator's `/etc/ingress-controller` `emptyDir`, like every managed
+    root, so the read-only root filesystem does not get in the way);
   - dhparam becomes a fixed, well-known group.
 
   Paths stay the same, so `nginx.conf` is the one that would be applied. The
@@ -1790,8 +1880,15 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   not signals) and read the token and client key. The validator therefore
   separates the two by uid:
   - **Two uids.** The agent runs as uid 0 with `capabilities.drop: [ALL]`
-    and `add: [SETUID, SETGID, KILL, NET_BIND_SERVICE]`,
-    `allowPrivilegeEscalation: false` and no `fsGroup`. It starts
+    and `add: [SETUID, SETGID, KILL, NET_BIND_SERVICE, CHOWN, DAC_OVERRIDE,
+    FOWNER]` (and `SYS_CHROOT` in a chroot pool, below),
+    `allowPrivilegeEscalation: false` and no `fsGroup`. Without
+    `DAC_OVERRIDE` uid 0 is held to ordinary permission checks, so each
+    added capability has one job: `CHOWN` to hand the per-request writable
+    directories to uid 101, `DAC_OVERRIDE` and `FOWNER` to walk and delete
+    whatever the child left there, including `0700` directories that
+    `nginx -t` creates (`client-body`, the auth cache path) and files a
+    hostile child `chmod`s to `0000`. It starts
     `nginx -t` with `SysProcAttr.Credential` set to uid 101 / gid 82 (the
     image's `www-data`, as today) in its own process group, and with
     `NET_BIND_SERVICE` as the child's only (ambient) capability, so
@@ -1817,7 +1914,12 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   - **Reliable clean-up.** After `nginx -t` returns or times out, the agent
     sends `SIGKILL` to every process of uid 101 (it holds `CAP_KILL`, and
     the child cannot stop it), checks `/proc` that none is left, and wipes
-    the managed roots, `/tmp` and `/var/log/nginx`. If any uid-101
+    the managed roots, `/tmp` and `/var/log/nginx`. The wipe works on
+    directory file descriptors (`openat`/`unlinkat` with `O_NOFOLLOW`) and
+    does not cross mount points, so a symlink the child planted cannot turn
+    the agent's `DAC_OVERRIDE` against files outside the wiped area. If any
+    uid-101 process survives or a path cannot be removed, the agent sets
+    `cleanup_ok: false`. If any uid-101
     process survives, the agent reports the failure and exits; the
     container restarts, which ends every process of the container.
   - **Liveness probe, mandatory.** The validator pod has a liveness probe
@@ -1839,9 +1941,10 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
 
   **Cost.** The validator does not meet the Pod Security `restricted`
   profile: it runs as uid 0 with added capabilities. `SETUID`, `SETGID`,
-  `KILL` and `NET_BIND_SERVICE` are in the `baseline` profile's allowed list (as is
-  `SYS_CHROOT`, which today's chroot image already adds), so the
-  validator's namespace needs `baseline`. The
+  `KILL`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER` and
+  `SYS_CHROOT` are all in the `baseline` profile's allowed list, so the
+  validator's namespace needs `baseline`, also for a chroot pool (no
+  `SYS_ADMIN`, no privilege escalation, see "Chroot pools" below). The
   platform namespace holds it, not a tenant namespace. A cluster that
   allows only `restricted` everywhere runs with
   `--admission-validation=disabled` (render-only, today's behaviour).
@@ -1859,6 +1962,35 @@ another tenant's live traffic. (c) is today's state and stays the fallback.
   Ingress it is. That is today's reload-path risk, limited to one
   IngressController by the split, and not something the validator can
   remove. A kernel-level escape is out of scope (1.3).
+- **Chroot pools.** Today's chroot image starts NGINX through
+  `/usr/bin/nginx`, a shell wrapper (`rootfs/nginx-chroot-wrapper.sh`) that
+  writes `/chroot/etc/resolv.conf` and runs `unshare -S 101 -R /chroot
+  nginx`. That `unshare` relies on its file capability (`cap_sys_chroot`,
+  `rootfs/Dockerfile-chroot`), which `no_new_privs` disables, and the chart
+  pays for it with `allowPrivilegeEscalation: true` and, under a seccomp
+  profile, `SYS_ADMIN` (`_helpers.tpl`); the wrapper's write also needs a
+  writable `/chroot/etc`. None of that fits the validator, so a chroot
+  validator does not use the wrapper:
+  - the agent, which holds `SYS_CHROOT` in a chroot pool, starts
+    `/usr/local/nginx/sbin/nginx -t` itself with `SysProcAttr.Chroot:
+    /chroot`, the same uid 101 / gid 82 credential and the same ambient
+    `NET_BIND_SERVICE` as above. The chroot happens in the child before the
+    uid change, so the child never holds `SYS_CHROOT`;
+    `allowPrivilegeEscalation` stays `false`, and `SYS_ADMIN` is not needed;
+  - the chroot image turns `/chroot/etc/resolv.conf` into a relative
+    symlink to `../run/resolv/resolv.conf`, which resolves to the same file
+    inside and outside the chroot. The validator mounts an `emptyDir` at
+    `/chroot/run/resolv` and the agent copies the pod's `/etc/resolv.conf`
+    there at start, so the root filesystem stays read-only. The writable
+    paths of the two-uid rules above are the `/chroot` targets of the
+    image's symlinks (`/chroot/tmp/nginx`, `/chroot/var/log/nginx`,
+    `/chroot/etc/ingress-controller`), each an `emptyDir`;
+  - the data plane in chroot mode keeps today's wrapper and today's chart
+    security context; the wrapper writes through the same symlink, so the
+    data plane mounts the same `emptyDir`. Hardening the chroot data plane
+    the same way is possible later and not part of this proposal.
+
+  PR 9 runs the validator e2e in a chroot pool as well.
 - **Isolation between tenants.** A compromised `nginx -t` in a shared pool
   sees only its own request (the rules of "What the validator receives"),
   cannot take the validator's credentials and does not outlive the request
@@ -1980,6 +2112,7 @@ Values keep their paths where the meaning is unchanged:
   control plane next to the legacy pods, the second turns the controller
   pods into data plane pods.
 - **`controlPlane.*`** (new): replicas, resources, image, PDB, nodeSelector,
+  `service.agentPort` (default 9443, never the webhook port, 8.3),
   `agentTLS` (self-generated or cert-manager) and `registry` (inline entries
   for topology B).
 - **`validator.*`** (new): `enabled`, replicas, HPA and resources.
@@ -2000,8 +2133,9 @@ and the chart routing them:
 - `controller.reportNodeInternalIp`.
 
 `controller.extraArgs`: the chart routes known flags to the side that owns
-them, using the table in 8.3, and passes unknown flags to the control plane
-with a NOTES warning.
+them, using the table in 8.3 (a flag listed for both sides, such as
+`--maxmind-edition-ids`, goes to both), and passes unknown flags to the
+control plane with a NOTES warning.
 
 `controller.maxmindLicenseKey` goes to the agent (6.4).
 
@@ -2064,6 +2198,37 @@ by name. The bootstrap Job has its own short-lived ServiceAccount with
 `deployments`/`daemonsets` `get` in the release namespace for the upgrade
 guard of 8.5, deleted with the hook, as the webhook's certgen Job has today.
 
+**`rbac.scope: true` installs.** Today they get no ClusterRole at all
+(`templates/clusterrole.yaml`), but `tokenreviews` exist only at cluster
+scope, so a split control plane cannot authenticate any agent without one.
+In split mode with `rbac.scope: true` the chart therefore renders a minimal
+ClusterRole holding only `tokenreviews` `create` (no read of any object, so
+the install's data access stays namespaced), or, with
+`controlPlane.rbac.tokenReviewClusterRole: false`, renders a ClusterRoleBinding
+to the built-in `system:auth-delegator` instead; if the release may not
+create cluster RBAC at all, the administrator creates that binding and
+the chart's NOTES name it. The chart fails rendering when `rbac.scope: true`,
+split mode and neither option are set together, rather than install a
+control plane that refuses every agent. The default flip of 8.5 does not
+apply to `rbac.scope: true` installs: they keep `controlPlane.enabled=false`
+until set explicitly.
+
+**One control plane per namespace.** The control plane's Service name is
+part of the token audience and the server certificate name (4.4), and the
+PKI Secrets, the fake-certificate Secret and the validator Deployment have
+fixed names (4.5, 3.7, 7.4) that the control plane's flags default to. A
+second release with `controlPlane.enabled` in the same namespace would
+therefore collide with the first. The chart checks this at render time
+(`lookup` of `Service/ingress-nginx-control-plane` owned by another
+release) and fails with a message, and the bootstrap Job repeats the check
+for renderers without cluster access. A second IngressController in the
+same namespace is a registry entry of the existing control plane, installed
+as a tenant-only release with `dataPlane.controlPlaneAddress` (8.2), or a
+legacy release; several legacy releases in one namespace keep working as
+today, since legacy mode creates none of these objects. The default flip of
+8.5 skips a release whose namespace already has another release's control
+plane.
+
 ### 8.3 Flags
 
 Control plane (unchanged meaning):
@@ -2095,7 +2260,11 @@ New on the control plane:
 
 - `--data-plane-registry` (namespace/name of the ConfigMap);
 - `--data-plane-service-account` (the implicit entry's identity);
-- `--agent-listen-address` (default `:8443`);
+- `--agent-listen-address` (default `:9443`). It must differ from the
+  webhook port, which moves to the same process and is `:8443` in the
+  chart (`controller.admissionWebhooks.port`); the control plane refuses to
+  start when the two collide, and the chart fails rendering when
+  `controlPlane.service.agentPort` equals `controller.admissionWebhooks.port`;
 - `--agent-tls-{ca,cert,key}-file`;
 - `--fake-certificate-secret`;
 - `--agent-ca-rotation-id` (8.5);
@@ -2108,7 +2277,7 @@ New on the control plane:
 Agent:
 
 - connection: `--control-plane-address` (default
-  `ingress-nginx-control-plane.<POD_NAMESPACE's control plane>.svc:8443`;
+  `ingress-nginx-control-plane.<POD_NAMESPACE's control plane>.svc:9443`;
   the chart sets it), `--tls-{ca,cert,key}-file`, `--token-file`,
   `--role=agent|validator`;
 - local: `--status-port`, `--stream-port`, `--healthz-port`,
@@ -2118,8 +2287,13 @@ Agent:
   `--report-status-classes`, `--time-buckets` and the other bucket flags,
   `--exclude-socket-metrics`;
 - GeoIP: `--maxmind-license-key`, `--maxmind-mirror`,
-  `--maxmind-retries-count`, `--maxmind-retries-timeout`;
-- other: `--profiling`, `--profiler-port`, `--internal-logger-address`.
+  `--maxmind-retries-count`, `--maxmind-retries-timeout`, and
+  `--maxmind-edition-ids` (also a control plane flag: which editions to
+  download, 6.4);
+- other: `--profiling`, `--profiler-port`, `--internal-logger-address`
+  (the agent starts the relay on it and reports it as the
+  `internal_logger_address` fact, so the control plane renders the same
+  address, 3.6).
 
 The agent refuses API and watch flags with a clear error, so a copied
 argument list fails loudly instead of being ignored.
@@ -2158,10 +2332,14 @@ agent.
   is new.
 - Class matching is per entry and uses today's code
   (`store.GetIngressClass`, `ingressclass.Configuration`).
-- An Ingress matched by two entries (same class, overlapping scopes) cannot
-  happen: one class value maps to at most one entry (3.4).
+- An Ingress matched by two entries cannot happen: the class rules of 3.4
+  make every way of matching (`ingressClassName`, the annotation,
+  `byName`, `watchWithoutClass`) point to at most one entry.
 - The webhook (`CheckIngress`) first finds the entry for the candidate's
-  class. If none matches, it accepts without checks, as today for a class the
+  class by evaluating every entry, not by stopping at the first match; if
+  more than one matches anyway (a registry bug), it rejects the Ingress with
+  an error instead of picking one, so a wrong entry's scope check can never
+  wave a candidate through. If none matches, it accepts without checks, as today for a class the
   controller does not own. It then requires the candidate's namespace to be
   inside that entry's `scope` (both `namespaces` and `namespaceSelector`) and
   accepts without checks otherwise, as today's `--watch-namespace` check
@@ -2232,6 +2410,10 @@ before any snapshot exists. Two things prevent it:
   `controlPlane.enabled=true` the default in release N, which is step 2 on
   its own and safe. `controller.split.enabled=true` becomes the default only
   in release N+1, so following the releases runs steps 2 and 3 in order.
+  Two kinds of install are left out of the flip and stay legacy until set
+  explicitly (8.2): `rbac.scope: true`, which needs the `tokenreviews`
+  decision first, and a second release in a namespace that already has a
+  control plane.
 - **The bootstrap Job refuses step 3 without step 2.** When
   `controller.split.enabled` is true, the pre-install/pre-upgrade hook Job
   (4.5) also checks the cluster: if the release's controller Deployment or
@@ -2707,7 +2889,9 @@ claims are missing; this design refuses instead (4.4).
     labels and its scrape target instead. During step 2 of a migration it
     is missing while a control plane replica holds the status Lease (8.5).
 12. **Validator privileges.** The validator's agent runs as uid 0 with only
-    `SETUID`, `SETGID`, `KILL` and `NET_BIND_SERVICE`, and runs `nginx -t` as uid 101 (7.4), so
+    `SETUID`, `SETGID`, `KILL`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE`
+    and `FOWNER` (plus `SYS_CHROOT` in a chroot pool), and runs `nginx -t`
+    as uid 101 (7.4), so
     its namespace needs Pod Security `baseline`. Recommendation: accept it
     for the platform namespace; clusters that allow only `restricted` run
     `--admission-validation=disabled` (today's render-only webhook). The
@@ -2739,11 +2923,14 @@ claims are missing; this design refuses instead (4.4).
   server-side apply (and the common GitOps tools in self-heal mode) leaves
   the `data` written by the control plane alone (4.5); PR 8 tests it.
 - In the validator, a uid-101 child started by a uid-0 agent that holds only
-  `SETUID`, `SETGID`, `KILL` and `NET_BIND_SERVICE` ends up with only the
+  the capabilities of 7.4 ends up with only the
   ambient `NET_BIND_SERVICE`, can run `nginx -t` on a full rendering with the
   writable paths of 7.4 (no bind or mkdir `[emerg]`), cannot signal
   or `ptrace` the agent or PID 1, cannot open the 0400 root-owned token and
-  client key, and is reliably killed by the agent's `SIGKILL` sweep (7.4).
+  client key, and is reliably killed by the agent's `SIGKILL` sweep (7.4);
+  the agent can `chown` the per-request directories to uid 101 and remove
+  everything the child left, including `0700` directories and `0000` files,
+  without following planted symlinks.
   This follows from Linux permission rules and was not run here. PR 9
   tests it with a candidate that forks a background process which tries
   to `SIGSTOP` the agent, read the token and the client key, and dial the
